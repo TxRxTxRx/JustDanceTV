@@ -5,7 +5,7 @@ import android.graphics.drawable.Drawable;
 
 /** 设置列表的线性图标，使用 24 × 24 坐标。 */
 final class SettingsIcon extends Drawable {
-    enum Kind { GAMEPAD, MUSIC, SCREEN, LIBRARY, PHONE, OPTIONS, HOME, EXIT, BACK, INFO, RESET, CLOUD, COLOR, REFRESH }
+    enum Kind { GAMEPAD, MUSIC, SCREEN, LIBRARY, PHONE, OPTIONS, HOME, EXIT, BACK, INFO, RESET, COLOR, REFRESH }
     private final Kind kind;
     private final Paint pen = new Paint(Paint.ANTI_ALIAS_FLAG);
 
@@ -61,10 +61,6 @@ final class SettingsIcon extends Drawable {
             case RESET:
                 line(c,3,6,21,6); line(c,9,3,15,3); c.drawRoundRect(6,6,18,21,2,2,pen);
                 line(c,10,10,10,17); line(c,14,10,14,17); break;
-            case CLOUD:
-                c.drawArc(2,10,10,18,90,180,false,pen);
-                c.drawArc(6,4,18,16,180,180,false,pen);
-                c.drawArc(14,10,22,18,-90,180,false,pen); line(c,6,18,18,18); break;
             case COLOR:
                 c.drawCircle(8,15,5,pen); c.drawCircle(16,15,5,pen); c.drawCircle(12,8,5,pen); break;
             case REFRESH:

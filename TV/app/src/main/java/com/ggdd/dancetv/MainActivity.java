@@ -275,7 +275,6 @@ public final class MainActivity extends Activity {
     private Runnable pendingAfterPermission;    // 授权成功后要继续执行的动作（如打开本地浏览器）
     private Runnable pendingAfterBtPermission;  // 蓝牙权限授权后继续（体感设置）
     private CrashLogServer crashServer;         // 局域网崩溃日志查看服务
-    private SongAdminServer songAdmin;            // 局域网歌曲管理后台（TCP 8897）
     private boolean inCrashLog;                 // 当前在崩溃日志页
     private java.util.ArrayList<Button> crashButtons = new java.util.ArrayList<>();
     private int crashFocus = 0;
@@ -343,8 +342,6 @@ public final class MainActivity extends Activity {
     // 曲库来源分开存：SMB 凭据走 ShareConfig（加密），本地路径单独存，互不覆盖。
     private static final String PREF_SOURCE = "source";
     private static final String KEY_LOCAL_PATH = "local_path";
-    private static final String KEY_WEBDAV = "webdav_cfg";  // url|user|pass
-    private WebDavSource.Config webdavCfg;                // 当前连接的 WebDAV 配置
     private void saveLocalSource(String path) {
         getSharedPreferences(PREF_SOURCE, 0).edit().putString(KEY_LOCAL_PATH, path).apply();
     }
@@ -354,51 +351,6 @@ public final class MainActivity extends Activity {
     private void clearLocalSource() {
         getSharedPreferences(PREF_SOURCE, 0).edit().remove(KEY_LOCAL_PATH).apply();
     }
-    /** WebDAV 配置持久化：url|user|pass（密码明文存本地私有目录，与 SMB 凭据同级信任模型）。 */
-    private void saveWebDav(String url, String user, String pass) {
-        String v = url + "|" + (user == null ? "" : user.replace("|", "")) + "|" + (pass == null ? "" : pass.replace("|", ""));
-        getSharedPreferences(PREF_SOURCE, 0).edit().putString(KEY_WEBDAV, v).apply();
-        webdavCfg = new WebDavSource.Config(url, user, pass, getCacheDir());
-    }
-    private String[] loadWebDav() {
-        String v = getSharedPreferences(PREF_SOURCE, 0).getString(KEY_WEBDAV, null);
-        if (v == null || v.isEmpty()) return null;
-        String[] p = v.split("\\|", -1);
-        if (p.length < 3) return null;
-        return new String[]{p[0], p[1], p[2]};
-    }
-
-    private WebDavSource.Config webdav() {
-        if (webdavCfg != null) return webdavCfg;
-        String[] c = loadWebDav();
-        if (c == null) return null;
-        webdavCfg = new WebDavSource.Config(c[0], c[1], c[2], getCacheDir());
-        return webdavCfg;
-    }
-    private boolean isWebDavRef(SongRef r) { return r != null && r.webdavUrl != null; }
-
-    /** 当前曲库来源的一行描述：存储方式 + 位置，用于“游戏文件设置”页顶部显示。 */
-    private String currentSourceLine() {
-        String local = loadLocalSource();
-        if (local != null && local.startsWith("file://")) {
-            String p = local.substring(7);
-            String kind = p.toLowerCase(Locale.ROOT).contains("emulated") ? "本地文件夹（内部存储）" : "移动存储（USB / SD 卡）";
-            return "当前来源：" + kind + "　位置：" + p;
-        }
-        try {
-            String[] c = ShareConfig.load(this);
-            if (c != null && c[0] != null && c[0].startsWith("smb://") && !c[0].isEmpty()) {
-                return "当前来源：局域网共享（NAS）　位置：" + c[0]
-                        + (c[2] != null && !c[2].isEmpty() ? "　已保存密码" : "　未保存密码");
-            }
-        } catch (Exception ignored) {}
-        String[] wd = null;
-        try { wd = loadWebDav(); } catch (Exception ignored) {}
-        if (wd != null && wd[0] != null && !wd[0].isEmpty())
-            return "当前来源：网络云盘（WebDAV）　位置：" + wd[0];
-        return "当前来源：尚未设置";
-    }
-
     // 主题：配色 + 循环视频背景（skin/<主题名>/skin.json、bg.mp4、bgm.mp3）
     private SkinTheme theme = new SkinTheme();
     private File themeBgFile;               // 已从共享/SAF 复制到本地缓存的 bg.mp4
@@ -760,9 +712,7 @@ public final class MainActivity extends Activity {
         LegacyLibrary.Chart legacy;
         Map<String, LegacyLibrary.Playlist> playlists;
         boolean duplicateTitle;
-        boolean readOnly() { return legacy != null && legacy.readOnly; }
         final boolean isJdtv;
-        String webdavUrl;   // WebDAV 曲包地址
         // 索引模式：元数据与封面直接从 song_index.json 预先填充，无需打开 IPK
         String idxId;     // 舞谱 id（如 cn_hello）：同歌不同版本共享，用于歌曲识别/分数聚合
         String idxUid;    // 绝对唯一记录键（id + 路径hash）：联网提交分数用
@@ -785,12 +735,6 @@ public final class MainActivity extends Activity {
             this.name = name; this.smb = smb; this.uri = uri; this.localFile = localFile;
             this.videoSmb = videoSmb; this.videoUri = videoUri; this.videoFile = videoFile;
             this.mapDir = mapDir; this.isJdtv = isJdtv;
-        }
-        /** WebDAV 来源：远端文件 URL 作为随机读的句柄。 */
-        static SongRef webdav(String name, String url, String mapDir, boolean isJdtv) {
-            SongRef r = new SongRef(name, null, null, null, null, null, null, mapDir, isJdtv);
-            r.webdavUrl = url;
-            return r;
         }
         SongRef fromIndex(String title, String artist, String year, String coach) {
             this.fromIndex = true;
@@ -924,17 +868,8 @@ public final class MainActivity extends Activity {
                     cachedCreds = result;
                     connect(result[0], result[1], result[2], true);
                 } else {
-                    // 已保存的 WebDAV 配置必须启动自动重连，
-                    // 否则会被误判为「首次使用」重新弹来源设置，每次进游戏都要重设读取方式。
-                    String[] wd = null;
-                    try { wd = loadWebDav(); } catch (Exception ignored) {}
-                    if (wd != null && wd[0] != null && !wd[0].isEmpty()) {
-                        cachedCreds = wd;
-                        connectWebDav(wd[0], wd[1], wd[2], true);
-                    } else {
-                        cachedCreds = result;
-                        discover("", "", true);
-                    }
+                    cachedCreds = result;
+                    discover("", "", true);
                 }
             });
         });
@@ -956,6 +891,8 @@ public final class MainActivity extends Activity {
     }
     private void cleanLegacyCache() {
         work.execute(() -> {
+            // 升级时清除旧版保存的明文云盘凭据，保留本地路径和 SMB 登录信息。
+            getSharedPreferences(PREF_SOURCE, 0).edit().remove("webdav_cfg").apply();
             File dir = new File(getCacheDir(), "song");
             File[] files = dir.listFiles();
             if (files != null) for (File f : files) f.delete();
@@ -1460,9 +1397,6 @@ public final class MainActivity extends Activity {
                             byte[] bytes = readAll(getContentResolver().openInputStream(cu), 2_000_000);
                             bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
                         }
-                    } else if (ref.webdavUrl != null && webdavCfg != null) {
-                        byte[] bytes = webdavCfg.readSmall("list/" + rel);
-                        if (bytes != null) bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
                     }
                 } catch (Exception ignored) {}
             }
@@ -2426,8 +2360,6 @@ public final class MainActivity extends Activity {
                 try { CrashReporter.clearLastCrash(this); } catch (Throwable ignored) {}
                 try { for (java.io.File f : CrashReporter.listCrashFiles(this)) f.delete(); } catch (Throwable ignored) {}
             }
-            // WebDAV 文本索引缓存（按地址隔离，清设置时一并删）
-            try { clearWebDavCache(); } catch (Throwable ignored) {}
         } catch (Throwable e) {
             Toast.makeText(this, "清除出错：" + e.getMessage(), Toast.LENGTH_LONG).show();
             return;
@@ -2578,359 +2510,6 @@ public final class MainActivity extends Activity {
         Button back = button("返回");
         back.setOnClickListener(v -> playerCardScreen());
         root.addView(back);
-    }
-
-    private SongAdminServer songAdminApi() {
-        if (songAdmin == null) {
-            songAdmin = new SongAdminServer(this, new SongAdminServer.Api() {
-                @Override public String listSongsJson() { return adminListSongs(); }
-                @Override public String versionNamesJson() { return adminVersionNames(); }
-                @Override public byte[] coverBytes(String key) { return adminCover(key); }
-                @Override public byte[] verLogoBytes(String id) { return adminVerLogo(id); }
-                @Override public String songInfoJson(String key) { return adminInfo(key); }
-                @Override public boolean deleteSong(String key) { return adminDelete(key); }
-                @Override public boolean uploadSong(String fileName, byte[] data) { return adminUpload(fileName, data); }
-                @Override public String rootLabel() { return currentSourceLine(); }
-            });
-        }
-        return songAdmin;
-    }
-
-    /** 稳定标识：本地用绝对路径，SMB 用 smb:// 路径，SAF 用 uri。网页回传后用同一标志反查。 */
-    private static String adminKey(SongRef r) {
-        if (r.legacy != null) {
-            String path = r.localFile != null ? r.localFile.getAbsolutePath() : r.smb.getPath();
-            return path + "#" + r.legacy.id;
-        }
-        if (r.webdavUrl != null) return r.webdavUrl;
-        if (r.localFile != null) return r.localFile.getAbsolutePath();
-        if (r.smb != null) { try { return r.smb.getPath(); } catch (Exception e) { return String.valueOf(r.smb); } }
-        if (r.uri != null) return r.uri.toString();
-        return r.name;
-    }
-    private SongRef adminFindRef(String key) {
-        if (key == null || allRefs == null) return null;
-        for (SongRef r : allRefs) {
-            if (r == null) continue;
-            if (key.equals(adminKey(r))) return r;
-            if (key.equals(r.idxId)) return r;
-        }
-        return null;
-    }
-
-    private String adminVersionNames() {
-        // 按 versionOrder(后台sort升序) 输出 [[id,name],...]，后台版本下拉按排序显示。
-        org.json.JSONArray arr = new org.json.JSONArray();
-        java.util.LinkedHashSet<String> keys = new java.util.LinkedHashSet<>();
-        if (versionOrder != null) for (String k : versionOrder) if (k != null && !k.isEmpty()) keys.add(k);
-        for (String k : versionNames.keySet()) if (k != null && !k.isEmpty()) keys.add(k);
-        for (String k : keys) {
-            String name = versionNames.get(k);
-            try {
-                org.json.JSONArray pair = new org.json.JSONArray();
-                pair.put(k);
-                pair.put(name == null || name.isEmpty() ? k : name);
-                arr.put(pair);
-            } catch (Exception ignored) {}
-        }
-        return arr.toString();
-    }
-
-    /** 全部歌曲 → JSON 数组。字段：key/title/artist/version(原始号)/versionName/difficulty/file/cover。 */
-    private String adminListSongs() {
-        org.json.JSONArray arr = new org.json.JSONArray();
-        if (allRefs == null) return arr.toString();
-        for (SongRef r : allRefs) {
-            if (r == null) continue;
-            try {
-                org.json.JSONObject o = new org.json.JSONObject();
-                o.put("key", adminKey(r));
-                o.put("readOnly", r.readOnly());
-                if (r.legacy != null) o.put("map", r.idxId);
-                o.put("duplicateTitle", r.duplicateTitle);
-                String title = r.idxTitle != null && !r.idxTitle.isEmpty() ? r.idxTitle : r.name;
-                o.put("title", title == null ? "" : title);
-                o.put("name", r.name == null ? "" : r.name);
-                o.put("artist", r.idxArtist == null ? "" : r.idxArtist);
-                String orig = r.idxOriginal == null ? "" : r.idxOriginal;
-                o.put("version", orig);
-                String vn = r.originalName != null && !r.originalName.isEmpty() ? r.originalName : versionNames.get(orig);
-                o.put("versionName", vn == null || vn.isEmpty() ? (orig.isEmpty() ? "" : ("版本" + orig)) : vn);
-                o.put("difficulty", r.idxDifficulty == null ? "" : r.idxDifficulty);
-                o.put("sweat", r.idxSweat == null ? "" : r.idxSweat);
-                String src = r.localFile != null ? r.localFile.getName()
-                        : (r.smb != null ? r.smb.getName() : r.name);
-                o.put("file", src == null ? "" : src);
-                o.put("cover", r.idxCover != null && !r.idxCover.isEmpty());
-                arr.put(o);
-            } catch (Exception ignored) {}
-        }
-        return arr.toString();
-    }
-
-    /** 详情 JSON：从 SongRef 的索引元数据直接取，不打开 IPK，秒回。 */
-    private String adminInfo(String key) {
-        org.json.JSONObject o = new org.json.JSONObject();
-        SongRef r = adminFindRef(key);
-        if (r == null) return o.toString();
-        try {
-            String title = r.idxTitle != null && !r.idxTitle.isEmpty() ? r.idxTitle : r.name;
-            o.put("title", title == null ? "" : title);
-            o.put("artist", r.idxArtist == null ? "" : r.idxArtist);
-            o.put("year", r.idxYear == null ? "" : r.idxYear);
-            o.put("coach", r.idxCoach == null ? "" : r.idxCoach);
-            String orig = r.idxOriginal == null ? "" : r.idxOriginal;
-            String vn = r.originalName != null && !r.originalName.isEmpty() ? r.originalName : versionNames.get(orig);
-            o.put("versionName", vn == null || vn.isEmpty() ? (orig.isEmpty() ? "" : ("版本" + orig)) : vn);
-            o.put("difficulty", r.idxDifficulty == null ? "" : r.idxDifficulty);
-            o.put("sweat", r.idxSweat == null ? "" : r.idxSweat);
-            o.put("file", r.localFile != null ? r.localFile.getName()
-                    : (r.smb != null ? r.smb.getName() : r.name));
-            String path = "";
-            if (r.localFile != null) path = r.localFile.getAbsolutePath();
-            else if (r.smb != null) path = String.valueOf(r.smb);
-            else if (r.uri != null) path = String.valueOf(r.uri);
-            o.put("path", path);
-            long size = 0;
-            try {
-                if (r.localFile != null) size = r.localFile.length();
-                else if (r.smb != null) size = r.smb.getContentLengthLong();
-            } catch (Exception ignored) {}
-            o.put("size", size > 0 ? (size / 1024 / 1024 + 1) + " MB" : "");
-        } catch (Exception ignored) {}
-        return o.toString();
-    }
-
-    /** 封面字节：本地读 list/<idxCover>，SMB 同理；索引无 cover 时回退从 IPK 抽。 */
-    private byte[] adminCover(String key) {
-        SongRef r = adminFindRef(key);
-        if (r == null) return null;
-        String rel = r.idxCover;
-        if (rel != null && !rel.isEmpty()) {
-            try {
-                if (r.localFile != null || localRoot != null) {
-                    byte[] b = readLibFile("list/" + rel, 4_000_000);
-                    if (b != null && b.length > 0) return b;
-                }
-                if (r.smb != null && indexRootSmb != null) {
-                    byte[] b = readAll(new SmbFile(indexRootSmb, "list/" + rel).getInputStream(), 4_000_000);
-                    if (b != null && b.length > 0) return b;
-                }
-                if (r.webdavUrl != null && webdavCfg != null) {
-                    byte[] b = webdavCfg.readSmall("list/" + rel);
-                    if (b != null && b.length > 0) return b;
-                }
-            } catch (Exception ignored) {}
-        }
-        // 回退：打开 IPK 抽封面缩略图
-        Ipk ipk = null;
-        try {
-            ipk = open(r);
-            Bitmap bm = coverOfNewIpk(ipk);
-            if (bm == null) return null;
-            Bitmap scaled = Bitmap.createScaledBitmap(bm, 640, 320, true);
-            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
-            scaled.compress(Bitmap.CompressFormat.JPEG, 82, bo);
-            if (scaled != bm) scaled.recycle();
-            bm.recycle();
-            return bo.toByteArray();
-        } catch (Exception e) { return null; }
-        finally { if (ipk != null) try { ipk.close(); } catch (Exception ignored) {} }
-    }
-
-    /** 版本logo字节：选定版本用其缓存图（verLogoRel key，含网络图），未选/找不到用默认 jd.png。返回 PNG。 */
-    private byte[] adminVerLogo(String id) {
-        Bitmap bm = null;
-        try {
-            if (id != null && !id.isEmpty() && !"0".equals(id)) {
-                bm = iconCache.get(verLogoRel(safeInt(id)));
-            }
-            if (bm == null) bm = iconCache.get("list/verlogo/jd.png");
-            if (bm == null) bm = readIcon("list/verlogo/jd.png");
-            if (bm == null) return null;
-            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
-            bm.compress(Bitmap.CompressFormat.PNG, 100, bo);
-            return bo.toByteArray();
-        } catch (Exception e) { return null; }
-    }
-
-    /** 硬删除：删 ipk + 侧载视频 + 同名封面，从内存列表移除并刷新；不可恢复。 */
-    private boolean adminDelete(final String key) {
-        final SongRef r = adminFindRef(key);
-        // Deleting one Legacy chart would also remove all other charts in its bundle.
-        if (r == null || r.readOnly()) return false;
-        final boolean[] ok = {false};
-        Thread t = new Thread(() -> {
-            try {
-                if (r.localFile != null) {
-                    File f = r.localFile;
-                    ok[0] = f.isFile() && f.delete();
-                    // 侧载视频
-                    String sname = sidecarName(f.getName(), r.mapDir);
-                    if (sname != null) { File sv = new File(f.getParentFile(), sname); if (sv.isFile()) sv.delete(); }
-                    // 同名封面
-                    File cv = new File(localRoot, "list/" + extraCoverRel(relOf(f)));
-                    if (cv.isFile()) cv.delete();
-                } else if (r.smb != null) {
-                    r.smb.delete(); ok[0] = true;
-                    try {
-                        String sname = sidecarName(r.smb.getName(), r.mapDir);
-                        if (sname != null) new SmbFile(r.smb.getParent() + "/" + sname, r.smb.getContext()).delete();
-                    } catch (Exception ignored) {}
-                    try {
-                        if (indexRootSmb != null && r.idxCover != null && !r.idxCover.isEmpty())
-                            new SmbFile(indexRootSmb, "list/" + r.idxCover).delete();
-                    } catch (Exception ignored) {}
-                } else if (r.uri != null) {
-                    try { ok[0] = getContentResolver().delete(r.uri, null, null) > 0; } catch (Exception ignored) {}
-                }
-            } catch (Exception ignored) {}
-            // 从内存移除（同 key 的所有条目，多舞谱组一首歌可能多条）
-            ui.post(() -> {
-                if (allRefs != null) {
-                    for (int i = allRefs.size() - 1; i >= 0; i--)
-                        if (allRefs.get(i) != null && key.equals(adminKey(allRefs.get(i)))) allRefs.remove(i);
-                }
-                if (currentRefs != null) {
-                    for (int i = currentRefs.size() - 1; i >= 0; i--)
-                        if (currentRefs.get(i) != null && key.equals(adminKey(currentRefs.get(i)))) currentRefs.remove(i);
-                }
-                refreshCurrentSongList();
-            });
-        }, "songadmin-del");
-        t.start();
-        try { t.join(15000); } catch (Exception ignored) {}
-        return ok[0];
-    }
-    /** localFile 的曲库相对路径（songs/xxx.ipk），用于定位同名封面。 */
-    private static String relOf(File f) {
-        // 封面按文件名同名，这里只需文件名即可生成 covers/xxx.jpg
-        return "songs/" + f.getName();
-    }
-
-    /** 上传单曲：写文件到 songs/ → 读元数据+存同名封面 → 追加附加索引 → 加入内存列表。 */
-    private boolean adminUpload(final String fileName, final byte[] data) {
-        if (fileName != null && !fileName.equals(new File(fileName).getName())) return false;
-        if (allRefs != null) {
-            for (SongRef ref : allRefs) {
-                if (ref != null && ref.readOnly() && ref.legacy.pack.name.equalsIgnoreCase(fileName)) return false;
-            }
-        }
-        if (fileName == null || data == null || data.length == 0) return false;
-        String lower = fileName.toLowerCase(java.util.Locale.ROOT);
-        if (!lower.endsWith(".ipk") && !lower.endsWith(".jdtv")) return false;
-        // 本地 File 源
-        if (localRoot != null) {
-            try {
-                File songsDir = new File(localRoot, "songs");
-                if (!songsDir.isDirectory()) songsDir.mkdirs();
-                File dst = new File(songsDir, fileName);
-                java.io.FileOutputStream fo = new java.io.FileOutputStream(dst);
-                try { fo.write(data); } finally { fo.close(); }
-                String rel = "songs/" + fileName;
-                Ipk ipk = null;
-                try {
-                    ipk = new Ipk(dst);
-                    String coverRel = saveExtraCover(localRoot, ipk, rel);
-                    org.json.JSONArray entries = new org.json.JSONArray();
-                    buildExtraEntries(ipk, rel, coverRel, entries);
-                    if (entries.length() == 0) return false;
-                    appendExtraAndRefresh(entries, localRoot, null, null);
-                    return true;
-                } finally { if (ipk != null) try { ipk.close(); } catch (Exception ignored) {} }
-            } catch (Exception e) { Log.i(TAG, "adminUpload(local) failed: " + e.getMessage()); return false; }
-        }
-        // SMB 源
-        if (indexRootSmb != null) {
-            try {
-                String[] cred = ShareConfig.load(this);
-                CIFSContext ctx = SingletonContext.getInstance()
-                        .withCredentials(new NtlmPasswordAuthenticator(
-                                cred != null ? cred[1] : null, cred != null ? cred[2] : null));
-                SmbFile songsDir = new SmbFile(indexRootSmb, "songs");
-                if (!songsDir.exists()) songsDir.mkdirs();
-                SmbFile dst = new SmbFile(songsDir, fileName);
-                java.io.OutputStream os = dst.getOutputStream();
-                try { os.write(data); } finally { os.close(); }
-                String rel = "songs/" + fileName;
-                Ipk ipk = null;
-                try {
-                    ipk = new Ipk(dst);
-                    String coverRel = saveExtraCoverSmb(indexRootSmb, ipk, rel);
-                    org.json.JSONArray entries = new org.json.JSONArray();
-                    buildExtraEntries(ipk, rel, coverRel, entries);
-                    if (entries.length() == 0) return false;
-                    appendExtraAndRefresh(entries, null, indexRootSmb, ctx);
-                    return true;
-                } finally { if (ipk != null) try { ipk.close(); } catch (Exception ignored) {} }
-            } catch (Exception e) { Log.i(TAG, "adminUpload(smb) failed: " + e.getMessage()); return false; }
-        }
-        return false; // SAF 源：浏览器上传暂不支持（无稳定写路径），设置里改用本机/共享曲库
-    }
-
-    /** 把新条目追加进附加索引（内存缓存+原子写回），并转 SongRef 加入内存列表、刷新。 */
-    private JSONObject extraIndexMem;
-    private void appendExtraAndRefresh(org.json.JSONArray entries, File rootFile, SmbFile rootSmb, CIFSContext ctx) {
-        try {
-            if (extraIndexMem == null) {
-                if (rootFile != null) extraIndexMem = readExtraIndex(rootFile);
-                else extraIndexMem = readExtraIndexSmb(rootSmb);
-            }
-            if (extraIndexMem == null) extraIndexMem = new org.json.JSONObject();
-            org.json.JSONArray arr = extraIndexMem.optJSONArray("songs");
-            if (arr == null) { arr = new org.json.JSONArray(); extraIndexMem.put("songs", arr); }
-            for (int i = 0; i < entries.length(); i++) arr.put(entries.getJSONObject(i));
-            extraIndexMem.put("version", 1);
-            extraIndexMem.put("generated", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.ROOT).format(new java.util.Date()));
-            if (rootFile != null) writeExtraIndex(rootFile, extraIndexMem);
-            else writeExtraIndexSmb(rootSmb, extraIndexMem);
-            // 新条目 → SongRef 追加到内存列表
-            org.json.JSONObject tmp = new org.json.JSONObject();
-            tmp.put("songs", entries);
-            final ArrayList<SongRef> added = rootFile != null
-                    ? refsFromIndex(tmp, null, null, null, null, rootFile)
-                    : refsFromIndex(tmp, rootSmb, null, ctx, null);
-            ui.post(() -> {
-                if (allRefs != null) allRefs.addAll(added);
-                if (currentRefs != null && allRefs != null) {
-                    currentRefs.clear(); currentRefs.addAll(allRefs);
-                }
-                refreshCurrentSongList();
-            });
-        } catch (Exception e) { Log.i(TAG, "appendExtra failed: " + e.getMessage()); }
-    }
-
-    /** 管理后台入口页：显示访问地址 + 二维码 + 启动说明。 */
-    private void songAdminScreen() {
-        stopPlayback();
-        atHome = true;
-        inSettingsSub = true;
-        screen("舞力全开TV版 · 歌曲管理后台");
-        status.setText("正在启动服务...");
-        SongAdminServer sv = songAdminApi();
-        sv.start();
-        String ip = CrashLogServer.localIp(this);
-        if (ip == null) {
-            status.setText("未取到局域网 IP，请确认已连接 Wi-Fi/网线");
-        } else {
-            final String url = "http://" + ip + ":" + SongAdminServer.PORT + "/";
-            status.setText("同一局域网内，用手机/电脑浏览器打开：\n" + url
-                    + "\n\n可查看全部歌曲/封面/信息、按版本难度筛选、\n多选批量上传 ipk、永久删除歌曲。");
-            try {
-                Bitmap qr = qrBitmap(QrEncoder.encode(url), 4); // 白边收窄到标准4模块(原dp(8)过宽)
-                ImageView iv = new ImageView(this);
-                iv.setImageBitmap(qr);
-                iv.setAdjustViewBounds(true);
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(280), dp(280));
-                lp.gravity = Gravity.CENTER_HORIZONTAL;
-                root.addView(iv, lp);
-            } catch (Exception ignored) {}
-        }
-        // 设置子页都要有可见「返回设置」按钮
-        Button adminBack = button("返回设置");
-        root.addView(adminBack);
-        adminBack.setOnClickListener(v -> settings(false));
-        focusNextFrame(adminBack);
     }
 
     private void crashLogScreen() {
@@ -3996,10 +3575,8 @@ public final class MainActivity extends Activity {
             });
         }
         page.option(SettingsIcon.Kind.LIBRARY,"局域网共享",null,"连接同一网络中电脑或存储设备的共享文件夹。",this::gameFileLan);
-        page.option(SettingsIcon.Kind.CLOUD,"网络云盘",null,"通过 WebDAV 连接云盘。",this::gameFileWebDav);
-        page.option(SettingsIcon.Kind.LIBRARY,"本地文件夹",null,"选择电视内存中的歌曲文件夹。",() -> withStorage(() -> browseLocalDir(new File("/storage/emulated/0"))));
-        page.option(SettingsIcon.Kind.LIBRARY,"移动存储",null,"读取 U 盘或移动硬盘中的歌曲。",() -> withStorage(this::browseMobileRoots));
-        page.option(SettingsIcon.Kind.PHONE,"远程管理歌曲",null,"用同一网络中的其他设备管理歌曲。",this::songAdminScreen);
+        page.option(SettingsIcon.Kind.LIBRARY,"本地文件夹",null,"选择电视内部存储中的曲库文件夹。",() -> withStorage(() -> browseLocalDir(android.os.Environment.getExternalStorageDirectory())));
+        page.option(SettingsIcon.Kind.LIBRARY,"移动存储",null,"选择 U 盘或移动硬盘中的曲库文件夹。",() -> withStorage(() -> browseStorageRoots(true)));
         if (canScan) page.option(SettingsIcon.Kind.OPTIONS,"曲库维护",null,"查看扫描结果，排查缺少歌曲的问题。",this::libraryMaintenance);
         page.show();
     }
@@ -4014,250 +3591,6 @@ public final class MainActivity extends Activity {
             if (!scanSummary.isEmpty() || !scanIssues.isEmpty()) page.option(SettingsIcon.Kind.INFO,"扫描结果",null,"查看上次扫描的详细信息。",this::scanDetails);
         }
         page.show();
-    }
-
-    /** 网络云盘设置：填标准 WebDAV 服务地址 + 账号 + 密码（不限定具体服务端）。 */
-    private void gameFileWebDav() {
-        inSettingsSub = true;
-        screen("网络云盘");
-        String[] c = null;
-        try { c = loadWebDav(); } catch (Exception ignored) {}
-        status.setText("输入云盘的 WebDAV 地址和登录信息，建议优先使用 HTTPS。播放歌曲需要保持联网。");
-        final EditText path = field("http://服务器:端口/dav/", c != null ? c[0] : "http://", false);
-        final EditText user = field("用户名", c != null ? c[1] : "", false);
-        final EditText pass = field("密码", c != null ? c[2] : "", true);
-        Button test = button("测试连接");
-        Button save = button("连接并使用");
-        Button back = button("返回");
-        root.addView(test); root.addView(path); root.addView(user); root.addView(pass);
-        root.addView(save); root.addView(back);
-        back.setOnClickListener(v -> settings(false));
-        test.requestFocus();
-        test.setOnClickListener(v -> {
-            final String url = path.getText().toString().trim();
-            if (!url.startsWith("http://") && !url.startsWith("https://")) {
-                status.setText("地址必须以 http:// 或 https:// 开头"); return;
-            }
-            status.setText("正在测试连接…");
-            final String u = user.getText().toString(), p = pass.getText().toString();
-            work.execute(() -> {
-                try {
-                    WebDavSource.Config cfg = new WebDavSource.Config(url, u, p, getCacheDir());
-                    cfg.test();
-                    ui.post(() -> status.setText("连接成功：可点「确认使用此选项」保存并扫描曲库"));
-                } catch (Exception e) {
-                    ui.post(() -> status.setText("连接失败：" + e.getMessage()));
-                }
-            });
-        });
-        save.setOnClickListener(v -> {
-            String url = path.getText().toString().trim();
-            if (!url.endsWith("/")) url += "/";
-            if (!url.startsWith("http://") && !url.startsWith("https://")) {
-                status.setText("地址必须以 http:// 或 https:// 开头"); return;
-            }
-            final String target = url, u = user.getText().toString(), p = pass.getText().toString();
-            status.setText("正在保存并连接…");
-            work.execute(() -> {
-                try {
-                    WebDavSource.Config cfg = new WebDavSource.Config(target, u, p, getCacheDir());
-                    cfg.test();
-                    saveWebDav(target, u, p);
-                    clearLocalSource();
-                    try { ShareConfig.save(MainActivity.this, "", "", ""); } catch (Exception ignored) {}
-                } catch (Exception e) {
-                    ui.post(() -> status.setText("连接失败：" + e.getMessage())); return;
-                }
-                ui.post(() -> { cachedCreds = new String[]{target, u, p}; connectWebDav(target, u, p, false); });
-            });
-        });
-    }
-
-    /** 连接 WebDAV 曲库：递归列目录 → 逐个打开 IPK 读歌名/舞谱 → 显示列表（等价无索引的本地扫描路径）。 */
-    private void connectWebDav(String url, String user, String pass, boolean auto) {
-        localRoot = null;
-        bgmFile = null; bgmSmb = null; bgmUri = null;
-        atHome = false;
-        loadingScreen();
-        final WebDavSource.Config cfg = new WebDavSource.Config(url, user, pass, getCacheDir());
-        webdavCfg = cfg;
-        work.execute(() -> {
-            try {
-                // WebDAV 模式首页/列表背景音乐无声：WebDAV 没有 bgmFile/bgmSmb/bgmUri，
-                // ensureBgm() 三源全空直接 return。这里把曲库根目录的 bgm.mp3 拉到缓存落地成 File，
-                // 复用现有本地文件 BGM 播放链路（不影响游戏歌曲音频，那条本就有 WebDAV 分支）。
-                loadWebDavBgm(cfg);
-                // 加载 WebDAV 曲库的版本表和网络版本表。
-                loadVersionNamesWebDav(cfg);
-                // 秒开路径：优先读曲库自带 list/song_index.json，元数据/封面齐全，无需逐包联网打开 IPK
-                ArrayList<SongRef> idxRefs = refsFromIndexWebDav(cfg);
-                if (idxRefs != null && !idxRefs.isEmpty()) {
-                    final ArrayList<SongRef> frefs = idxRefs;
-                    afterLaunch(() -> showSongs(frefs, "网络云盘 WebDAV", true));
-                    return;
-                }
-                // 回退：无索引时逐包扫描（慢），拿到 {url, name, size}
-                final ArrayList<String[]> found = new ArrayList<>(); // {url, name, size}
-                ArrayList<String> errors = new ArrayList<>();
-                collectWebDav(cfg, cfg.base + "/", found, 0, new java.util.HashSet<>(), errors);
-                if (found.isEmpty() && !errors.isEmpty()) throw new IOException(errors.get(0));
-                if (found.isEmpty()) {
-                    ui.post(() -> error("WebDAV 目录里没找到 .jdtv/.ipk 歌曲包",
-                            new IOException("请确认地址指向曲库根目录，且文件可从该 WebDAV 账号读取")));
-                    return;
-                }
-                // 2) 读本地文本索引缓存（按地址隔离）
-                org.json.JSONObject cache = readWebDavCache(cfg.base);
-                org.json.JSONObject fresh = new org.json.JSONObject();
-                ArrayList<SongRef> refs = new ArrayList<>();
-                int reused = 0, probed = 0;
-                for (String[] f : found) {
-                    String curl = f[0], n = f[1];
-                    long size = 0;
-                    try { size = Long.parseLong(f[2]); } catch (Exception ignored) {}
-                    boolean jdtv = n.toLowerCase(Locale.ROOT).endsWith(".jdtv");
-                    ArrayList<String> dirs = new ArrayList<>();
-                    // 命中缓存且大小未变 → 直接用，不联网打开包
-                    org.json.JSONObject hit = cache.optJSONObject(curl);
-                    if (hit != null && hit.optLong("size", -1) == size) {
-                        org.json.JSONArray ja = hit.optJSONArray("dirs");
-                        if (ja != null) for (int i = 0; i < ja.length(); i++) dirs.add(ja.optString(i));
-                        reused++;
-                    } else {
-                        SongRef probeRef = SongRef.webdav(n, curl, null, jdtv);
-                        try (Ipk probe = open(probeRef)) { dirs.addAll(probe.songDirs()); }
-                        catch (Exception failed) { errors.add(n + " " + failed.getMessage()); continue; }
-                        probed++;
-                    }
-                    if (dirs.isEmpty()) dirs.add("");
-                    // 写回新缓存（只存文本，封面不落地）
-                    org.json.JSONObject e = new org.json.JSONObject();
-                    e.put("size", size);
-                    org.json.JSONArray ja = new org.json.JSONArray();
-                    for (String d : dirs) ja.put(d);
-                    e.put("dirs", ja);
-                    try { fresh.put(curl, e); } catch (Exception ignored) {}
-                    for (String d : dirs) {
-                        String label = dirs.size() == 1 ? n : n + " · " + shortMap(d);
-                        refs.add(SongRef.webdav(label, curl, d.isEmpty() ? null : d, jdtv));
-                    }
-                }
-                // 3) 写回缓存（删掉远端已不存在/已改名的旧条目，天然实现差异移除）
-                if (refs.isEmpty() && !errors.isEmpty()) throw new IOException(errors.get(0));
-                if (errors.isEmpty()) writeWebDavCache(cfg.base, fresh);
-                Collections.sort(refs, (a, b) -> String.CASE_INSENSITIVE_ORDER.compare(a.name, b.name));
-                final ArrayList<SongRef> frefs = refs;
-                final int freused = reused, fprobed = probed;
-                afterLaunch(() -> {
-                    showSongs(frefs, "网络云盘 WebDAV", true);
-                    Toast.makeText(MainActivity.this,
-                            (errors.isEmpty() ? "" : "扫描不完整，" + errors.size() + " 项失败，可重新扫描。首项 " + errors.get(0) + "\n") + "WebDAV 已载入 " + frefs.size() + " 首（缓存 " + freused + " · 新读 " + fprobed + "）",
-                            Toast.LENGTH_SHORT).show();
-                });
-            } catch (Exception e) {
-                error("读取 WebDAV 曲库失败", e);
-            }
-        });
-    }
-
-    /** WebDAV 背景音乐落地：把曲库根目录 bgm.mp3 拉到本地缓存文件，设为 bgmFile，
-     *  让 ensureBgm() 走既有 FileMediaSource 链路播放。候选顺序：主题目录 → skin/bgm.mp3 → 索引 bgm 字段。 */
-    private void loadWebDavBgm(WebDavSource.Config cfg) {
-        ArrayList<String> cands = new ArrayList<>();
-        try {
-            String themeName = SkinTheme.currentName(this);
-            String bgmName = theme.bgmFile != null && !theme.bgmFile.isEmpty() ? theme.bgmFile : "bgm.mp3";
-            cands.add("skin/" + themeName + "/" + bgmName);
-            cands.add("skin/" + themeName + "/bgm.mp3");
-        } catch (Exception ignored) {}
-        cands.add("skin/bgm.mp3");
-        // 索引里若有 bgm 相对路径，追加到候选末尾
-        try {
-            byte[] ib = cfg.readSmall("list/song_index.json");
-            if (ib != null && ib.length > 0) {
-                JSONObject idx = new JSONObject(new String(ib, StandardCharsets.UTF_8));
-                String bgmRel = idx.optString("bgm", "");
-                if (!bgmRel.isEmpty() && !cands.contains(bgmRel)) cands.add(bgmRel);
-            }
-        } catch (Exception ignored) {}
-        for (String rel : cands) {
-            try {
-                byte[] data = cfg.readSmall(rel);
-                if (data == null || data.length < 1024) continue; // 太小不算有效 mp3
-                java.io.File f = java.io.File.createTempFile("jdtv_webdav_bgm_", ".mp3", getCacheDir());
-                java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
-                try { fos.write(data); } finally { fos.close(); }
-                bgmFile = f;
-                Log.i(TAG, "WebDAV BGM loaded: " + rel + " size=" + data.length);
-                // 落地是异步的，可能晚于页面首次 ensureBgm()，这里主动补一次启动。
-                ui.post(() -> ensureBgm());
-                break;
-            } catch (Exception ignored) {}
-        }
-    }
-
-    /** WebDAV 版本对照表：读曲库 list/versions.json 填 versionNames，
-     *  网络版本表由 loadVersionsFromNet() 异步覆盖。缺文件时静默（仍可用网络表）。 */
-    private void loadVersionNamesWebDav(WebDavSource.Config cfg) {
-        try {
-            byte[] b = cfg.readSmall("list/versions.json");
-            if (b == null || b.length == 0) return; // 不 clear：保留网络缓存表
-            parseVersions(new String(b, StandardCharsets.UTF_8));
-            Log.i(TAG, "VERSIONS loaded (WEBDAV): " + versionNames.size());
-        } catch (Exception e) {
-            Log.i(TAG, "VERSIONS unavailable (WEBDAV): " + e.getMessage());
-        }
-    }
-
-    /** 递归收集 WebDAV 目录下所有歌曲包：{url, name, size}。 */
-    private void collectWebDav(WebDavSource.Config cfg, String dir, ArrayList<String[]> out, int depth,
-                               java.util.Set<String> seen, ArrayList<String> errors) throws Exception {
-        if (!seen.add(dir)) return;
-        if (depth > 8) { errors.add("目录超过 8 层"); return; }
-        java.util.List<WebDavSource.Entry> list;
-        try { list = cfg.list(dir); }
-        catch (Exception failure) {
-            if (depth == 0) throw failure;
-            errors.add(new java.net.URL(dir).getPath() + " " + failure.getMessage());
-            return;
-        }
-        for (WebDavSource.Entry e : list) {
-            if (e.dir) collectWebDav(cfg, e.url, out, depth + 1, seen, errors);
-            else if (isPackage(e.name) && seen.add(e.url))
-                out.add(new String[]{e.url, e.name, String.valueOf(e.size)});
-        }
-    }
-
-    /** WebDAV 文本索引缓存目录（按地址 hash 隔离，仅存歌名/URL/曲目，绝不存封面）。 */
-    private java.io.File webDavCacheFile(String base) {
-        int h = base == null ? 0 : base.hashCode();
-        java.io.File dir = new java.io.File(getCacheDir(), "webdav_index");
-        if (!dir.exists()) dir.mkdirs();
-        return new java.io.File(dir, "idx_" + Integer.toHexString(h) + ".json");
-    }
-    private org.json.JSONObject readWebDavCache(String base) {
-        try {
-            java.io.File f = webDavCacheFile(base);
-            if (!f.exists()) return new org.json.JSONObject();
-            byte[] b = readAll(new java.io.FileInputStream(f), 40_000_000);
-            return new org.json.JSONObject(new String(b, StandardCharsets.UTF_8));
-        } catch (Exception e) { return new org.json.JSONObject(); }
-    }
-    private void writeWebDavCache(String base, org.json.JSONObject obj) {
-        try {
-            java.io.File f = webDavCacheFile(base);
-            java.io.File tmp = new java.io.File(f.getParentFile(), f.getName() + ".tmp");
-            java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp);
-            fos.write(obj.toString().getBytes(StandardCharsets.UTF_8)); fos.flush(); fos.close();
-            if (f.exists()) f.delete();
-            tmp.renameTo(f);
-        } catch (Exception ignored) {}
-    }
-    /** 清除所有 WebDAV 文本缓存（清除功能调用）。 */
-    private void clearWebDavCache() {
-        java.io.File dir = new java.io.File(getCacheDir(), "webdav_index");
-        java.io.File[] fs = dir.listFiles();
-        if (fs != null) for (java.io.File f : fs) f.delete();
     }
 
     /** 局域网共享设置：扫描或手动填写地址，确认使用。 */
@@ -4298,15 +3631,26 @@ public final class MainActivity extends Activity {
         });
     }
 
-    /** 移动存储：只列 USB / SD 卡，逐级浏览后确认使用。 */
-    private void browseMobileRoots() {
-        screen("游戏文件设置 · 移动存储");
-        status.setText("以下是检测到的 USB / SD 卡；进入后逐级翻文件夹，找到曲库目录再确认使用。");
-        final ArrayList<File> roots = new ArrayList<>();
-        for (File f : localRoots()) {
-            String p = f.getAbsolutePath().toLowerCase(Locale.ROOT);
-            if (!p.contains("emulated")) roots.add(f);   // 排除内部存储
+    private void browseStorageRoots(boolean removableOnly) {
+        final ArrayList<File> roots = localRoots();
+        if (removableOnly) {
+            File primary = android.os.Environment.getExternalStorageDirectory();
+            for (int i = roots.size() - 1; i >= 0; i--) {
+                File root = roots.get(i);
+                try {
+                    if (!android.os.Environment.isExternalStorageRemovable(root)) roots.remove(i);
+                } catch (IllegalArgumentException unknownVolume) {
+                    // 部分电视的 USB 挂载目录未登记在系统卷列表中。
+                    if (root.equals(primary) || root.getPath().startsWith("/storage/emulated/")) roots.remove(i);
+                }
+            }
+            if (roots.size() == 1) {
+                browseLocalDir(roots.get(0));
+                return;
+            }
         }
+        screen(removableOnly ? "移动存储" : "选择存储设备");
+        status.setText("请选择曲库所在的存储设备。");
         final BaseAdapter adapter = new BaseAdapter() {
             public int getCount() { return roots.size(); }
             public Object getItem(int p) { return roots.get(p); }
@@ -4332,57 +3676,16 @@ public final class MainActivity extends Activity {
         list.setItemsCanFocus(false);
         list.setOnItemClickListener((p, view, position, id) -> browseLocalDir(roots.get(position)));
         root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
-        if (roots.isEmpty()) status.setText("没检测到 USB / SD 卡。请确认移动存储已插好，或改用“本地文件夹 / 局域网共享”。");
-        else list.requestFocus();
-    }
-
-    /** 列出本机所有可用存储设备（内部存储 / USB / SD 卡），点进去再逐级浏览文件夹。 */
-    private void browseLocalRoots() {
-        screen("本地文件夹 · 选择存储设备");
-        status.setText("先选曲库所在的存储设备（U 盘显示为“USB 存储”，并标注容量）；进去后可像局域网一样逐级翻文件夹。");
-        final ArrayList<File> roots = localRoots();
-        final BaseAdapter adapter = new BaseAdapter() {
-            public int getCount() { return roots.size(); }
-            public Object getItem(int p) { return roots.get(p); }
-            public long getItemId(int p) { return p; }
-            public View getView(int p, View cv, ViewGroup par) {
-                File f = roots.get(p);
-                LinearLayout row = new LinearLayout(MainActivity.this);
-                row.setOrientation(LinearLayout.VERTICAL);
-                row.setPadding(dp(14), dp(10), dp(14), dp(10));
-                row.setBackground(rowSelector());
-                row.addView(text(storageLabel(f), 19));
-                row.addView(text(f.getAbsolutePath(), 13));
-                return row;
-            }
-        };
-        File usbFound = null;
-        for (File f : roots) if (isUsbRoot(f)) { usbFound = f; break; }
-        final File usb = usbFound;
-        if (usb != null) {
-            Button usbBtn = button("检测到 USB 存储 → 直接进入");
-            root.addView(usbBtn);
-            usbBtn.setOnClickListener(v -> browseLocalDir(usb));
-            status.setText("检测到 USB 存储，按上方按钮可直接进入；曲库若在内部存储，请在下面选“内部存储”。");
-        }
-        Button backSettings = button("返回");
-        root.addView(backSettings);
-        backSettings.setOnClickListener(v -> settings(false));
-        ListView list = new ListView(this);
-        list.setAdapter(adapter);
-        list.setSelector(new ColorDrawable(Color.TRANSPARENT));
-        list.setFocusable(true);
-        list.setItemsCanFocus(false);
-        list.setOnItemClickListener((p, view, position, id) -> browseLocalDir(roots.get(position)));
-        root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
-        if (roots.isEmpty()) status.setText("没检测到可读的本地存储。请确认 U 盘插好，或改用局域网 NAS。");
-        else list.requestFocus();
+        if (roots.isEmpty()) {
+            status.setText(removableOnly ? "未检测到可读取的移动存储，请检查设备连接。" : "没有可读取的存储设备。");
+            back.requestFocus();
+        } else list.requestFocus();
     }
 
     /** 收集所有可访问的存储根：内部存储 + 外置 USB/SD 卡（跨品牌，不依赖 DocumentsUI）。 */
     private ArrayList<File> localRoots() {
         java.util.LinkedHashSet<String> paths = new java.util.LinkedHashSet<>();
-        File internal = new File("/storage/emulated/0");
+        File internal = android.os.Environment.getExternalStorageDirectory();
         if (internal.isDirectory()) paths.add(internal.getAbsolutePath());
         try {
             File[] ext = getExternalFilesDirs(null);
@@ -4471,11 +3774,10 @@ public final class MainActivity extends Activity {
      * 完全不依赖系统文件选择器 / DocumentsUI，任何品牌电视都能用。
      */
     private void browseLocalDir(final File dir) {
-        screen("游戏文件设置 · 选择曲库目录");
+        screen("选择曲库文件夹");
         File effectiveRoot = guessLibraryRoot(dir);
-        String hint = "当前：" + dir.getAbsolutePath() + "　（请选择曲库根目录或存放 IPK 的文件夹）";
-        if (!effectiveRoot.getAbsolutePath().equals(dir.getAbsolutePath()))
-            hint += "　[防呆] 当前不是曲库根目录，确认时会自动改用上级：" + effectiveRoot.getAbsolutePath();
+        String hint = "当前文件夹：" + dir.getAbsolutePath();
+        if (!effectiveRoot.equals(dir)) hint += "　将使用上级文件夹：" + effectiveRoot.getAbsolutePath();
         status.setText(hint);
         final ArrayList<File> dirs = new ArrayList<>();
         File[] all = dir.listFiles();
@@ -4539,17 +3841,18 @@ public final class MainActivity extends Activity {
         root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
 
         useHere.setOnClickListener(v -> {
-            File chosen = guessLibraryRoot(dir);  // 防呆：选到 songs/ 子目录时自动改用曲库根
-            String target = "file://" + chosen.getAbsolutePath();
-            if (!chosen.getAbsolutePath().equals(dir.getAbsolutePath()))
-                Toast.makeText(MainActivity.this, "已自动修正曲库目录为上级：" + chosen.getAbsolutePath(), Toast.LENGTH_LONG).show();
+            if (!effectiveRoot.isDirectory() || !effectiveRoot.canRead()) {
+                status.setText("无法读取曲库文件夹，请检查设备连接和存储权限。");
+                return;
+            }
+            String target = "file://" + effectiveRoot.getAbsolutePath();
             saveLocalSource(target);          // 本地路径单独存，不覆盖 SMB 凭据
             cachedCreds = new String[]{target, "", ""};
             connect(target, "", "", false);
         });
         up.setEnabled(parent != null);
         up.setOnClickListener(v -> { if (parent != null) browseLocalDir(parent); });
-        toRoots.setOnClickListener(v -> browseLocalRoots());
+        toRoots.setOnClickListener(v -> browseStorageRoots(false));
         toSettings.setOnClickListener(v -> settings(false));
         if (dirs.isEmpty()) useHere.requestFocus(); else list.requestFocus();
     }
@@ -4576,12 +3879,11 @@ public final class MainActivity extends Activity {
             ui.post(() -> {
                 try {
                     gameDialog("第一次使用",
-                            "本应用本身不含歌曲，请先指定歌曲库的位置：\n"
-                                    + "1. 点「选择曲库位置」，选择来源：\n"
-                                    + "   · 局域网共享(NAS/电脑)：扫描，或填 smb://服务器/共享/目录\n"
-                                    + "   · U盘 / 本地文件夹：逐级找到曲库目录\n"
-                                    + "2. 选择含 songs 的曲库根目录，或直接存放 IPK 的文件夹。\n"
-                                    + "3. 选好后会自动返回这里，开始加载歌曲。", null,
+                            "请选择曲库所在的位置。\n"
+                                    + "电视内部存储选「本地文件夹」。\n"
+                                    + "U 盘或移动硬盘选「移动存储」。\n"
+                                    + "电脑或 NAS 选「局域网共享」。\n"
+                                    + "选择存放曲包的文件夹，或 songs 的上级文件夹。", null,
                             new String[]{"去选择曲库位置", "知道了"},
                             new Runnable[]{ () -> settings(true), null });
                 } catch (Exception ignored) {}
@@ -5015,69 +4317,6 @@ public final class MainActivity extends Activity {
         return refs;
     }
 
-    /** WebDAV 秒开：读 list/song_index.json，用现成元数据直接构建列表（等价本地索引模式），
-     *  避免逐包联网打开 IPK（1448 首会卡很久）。返回 null 表示无索引，调用方回退旧扫描路径。 */
-    private ArrayList<SongRef> refsFromIndexWebDav(WebDavSource.Config cfg) {
-        try {
-            byte[] b = cfg.readSmall("list/song_index.json");
-            if (b == null || b.length == 0) return null;
-            JSONObject obj = new JSONObject(new String(b, StandardCharsets.UTF_8));
-            if (obj.optInt("version", 0) < 1) return null;
-            JSONArray arr = obj.optJSONArray("songs");
-            if (arr == null) return null;
-            String root = cfg.base; // 已 normalize 去掉末尾 /
-            ArrayList<SongRef> refs = new ArrayList<>();
-            for (int i = 0; i < arr.length(); i++) {
-                try {
-                    JSONObject s = arr.getJSONObject(i);
-                    String path = s.optString("path", "");   // songs/xxx.jdtv
-                    String map = s.optString("map", "");
-                    String name = s.optString("name", "");
-                    if (name.isEmpty()) {
-                        String[] parts = path.split("/");
-                        name = parts[parts.length - 1];
-                    }
-                    if (path.isEmpty()) continue;
-                    boolean jdtv = s.optBoolean("jdtv", false) || name.toLowerCase(Locale.ROOT).endsWith(".jdtv");
-                    // URL 编码路径里的空格/中文等；保留 / 分隔符
-                    String encPath = encodeWebDavPath(path);
-                    String url = root + "/" + encPath;
-                    String label = map.isEmpty() ? name : name + " · " + shortMap(map);
-                    SongRef ref = SongRef.webdav(label, url, map.isEmpty() ? null : map, jdtv);
-                    ref.fromIndex(s.optString("title", ""), s.optString("artist", ""),
-                            s.optString("year", ""), s.optString("coach", ""));
-                    ref.idxId = s.optString("id", "");
-                    if (ref.idxId.isEmpty()) ref.idxId = map;
-                    ref.idxUid = s.optString("uid", "");
-                    ref.idxOriginal = s.optString("original", "");
-                    if (!ref.idxOriginal.isEmpty() && !"0".equals(ref.idxOriginal))
-                        ref.originalName = versionNames.get(ref.idxOriginal);
-                    ref.idxDifficulty = s.optString("difficulty", "");
-                    ref.idxSweat = s.optString("sweat", "");
-                    ref.idxCover = s.optString("cover", "");
-                    refs.add(ref);
-                } catch (Exception ignored) {}
-            }
-            Log.i(TAG, "WebDAV INDEX: " + refs.size() + " songs from song_index.json");
-            return refs;
-        } catch (Exception e) {
-            Log.i(TAG, "WebDAV INDEX unavailable: " + e.getMessage());
-            return null;
-        }
-    }
-
-    /** WebDAV 相对路径转 URL 编码：保留 / 与各段分隔符，仅编码段内特殊字符。 */
-    private static String encodeWebDavPath(String rel) {
-        String[] segs = rel.split("/");
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < segs.length; i++) {
-            if (i > 0) sb.append('/');
-            try { sb.append(java.net.URLEncoder.encode(segs[i], "UTF-8").replace("+", "%20")); }
-            catch (Exception e) { sb.append(segs[i]); }
-        }
-        return sb.toString();
-    }
-
     // ============ 自由导入 ipk：扫描 songs/ 目录，自动增量补进列表 + 同名封面 ============
     // 设计：不动外部工具生成的主 song_index.json。新增/删除的 ipk 差异记在独立附加索引
     //   list/song_index_extra.json；封面抽成同名小图存 list/covers/<ipk同名>.jpg。
@@ -5129,8 +4368,7 @@ public final class MainActivity extends Activity {
             boolean missing = false;
             try {
                 if (r.legacy != null) continue;
-                if (r.webdavUrl != null) missing = false; // WebDAV：联网过滤交给专用流程，避免网络抖动误删
-                else if (r.localFile != null) missing = !r.localFile.isFile();
+                if (r.localFile != null) missing = !r.localFile.isFile();
                 else if (r.smb != null) missing = !r.smb.exists();
             } catch (Exception ignored) { missing = false; } // 网络抖动判不出 → 保留，避免误删
             if (missing) { refs.remove(i); removed++; }
@@ -5981,8 +5219,9 @@ public final class MainActivity extends Activity {
         loadingScreen();
         work.execute(() -> {
             try {
+                if (!root.isDirectory() || !root.canRead())
+                    throw new IOException("无法读取曲库，请检查存储设备和权限：" + root);
                 if (auto && restoreLibrary(root, null, "", "本地文件夹")) return;
-                if (!root.isDirectory()) throw new IOException("目录不存在：" + path);
                 // 主题（skin.json 已在 loadThemeSync 内按 localRoot 读取）
                 loadThemeSync(null, null);
                 applyLaunchCover(null, null);
@@ -6770,7 +6009,10 @@ public final class MainActivity extends Activity {
     /** 收藏键：索引曲优先用 uid；普通曲用 id/路径/舞谱拼稳定键。 */
     private String favoriteKey(SongRef r) {
         if (r == null) return null;
-        if (r.legacy != null) return adminKey(r);
+        if (r.legacy != null) {
+            String path = r.localFile != null ? r.localFile.getAbsolutePath() : r.smb.getPath();
+            return path + "#" + r.legacy.id;
+        }
         if (r.idxUid != null && !r.idxUid.isEmpty()) return r.idxUid;
         String id = r.idxId != null ? r.idxId : "";
         String map = r.mapDir != null ? r.mapDir : "";
@@ -8047,9 +7289,6 @@ public final class MainActivity extends Activity {
                         String[] pp = coverRel.split("/");
                         Uri cu = findLocalByName(pp[pp.length - 1]);
                         if (cu != null) bytes = readAll(getContentResolver().openInputStream(cu), 2_000_000);
-                    } else if (s.ref.webdavUrl != null && webdavCfg != null) {
-                        // WebDAV 索引封面：从 list/<coverRel> GET 小图，不打开 IPK
-                        bytes = webdavCfg.readSmall("list/" + coverRel);
                     }
                     if (bytes != null) bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
                 } catch (Exception e) {
@@ -8493,7 +7732,6 @@ public final class MainActivity extends Activity {
 
     private Ipk open(SongRef ref) throws IOException {
         if (ref.legacy != null) return ref.legacy.open();
-        if (isWebDavRef(ref)) return new Ipk(new WebDavSource.Reader(webdav(), ref.webdavUrl));
         if (ref.smb != null) return new Ipk(ref.smb);
         if (ref.localFile != null) return new Ipk(ref.localFile);
         return new Ipk(new UriSources.Reader(this, ref.uri));
@@ -8575,7 +7813,6 @@ public final class MainActivity extends Activity {
             return asset.pack.file != null ? new FileMediaSource(asset.pack.file, e)
                     : new SmbMediaSource(asset.pack.smb, e);
         }
-        if (isWebDavRef(ref)) return new WebDavSource.Media(webdav(), ref.webdavUrl, e);
         if (video && !ref.isJdtv) {
             if (ref.videoSmb != null) {
                 MediaDataSource ds = new SmbMediaSource(ref.videoSmb);
@@ -12927,7 +12164,6 @@ public final class MainActivity extends Activity {
         stopSongPreview(); // 销毁时释放预览播放器与临时文件
         stopBgm();
         if (crashServer != null) { crashServer.stop(); crashServer = null; }
-        if (songAdmin != null) { songAdmin.stop(); songAdmin = null; }
         if (bgView != null) { bgView.release(); bgView = null; }
         if (ambientBg != null) { ambientBg.release(); ambientBg = null; }
         stopPlayback();

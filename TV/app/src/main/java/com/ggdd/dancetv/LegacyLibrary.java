@@ -161,17 +161,15 @@ final class LegacyLibrary {
         final String id, dir;
         final List<Ipk.Entry> entries = new ArrayList<>();
         final String title, artist, year, original, coaches, difficulty, sweat;
-        final boolean readOnly;
         Pictures pictures;
         Asset template, audio;
         Asset video;
         Pack sidecar;
 
-        Chart(Pack pack, String dir, String id, JSONObject desc, boolean multi) {
+        Chart(Pack pack, String dir, String id, JSONObject desc) {
             this.pack = pack;
             this.id = id;
             this.dir = dir;
-            readOnly = multi || dir.startsWith(NX);
             title = desc.optString("Title", id);
             artist = desc.optString("Artist", "");
             year = desc.optString("JDVersion", "");
@@ -463,7 +461,7 @@ final class LegacyLibrary {
                 id = lower(info.optString("MapName", fallback));
             }
             if (id.isEmpty()) throw new IOException("舞谱编号为空");
-            Chart chart = new Chart(pack, dir, id, info, multi);
+            Chart chart = new Chart(pack, dir, id, info);
             chart.pictures = pictures;
             if (mapId(path) != null) {
                 List<Ipk.Entry> entries = byMap.get(id);

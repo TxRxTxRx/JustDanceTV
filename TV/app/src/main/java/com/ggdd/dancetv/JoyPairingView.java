@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.*;
 import android.os.SystemClock;
 import android.view.View;
+import android.view.KeyEvent;
 
 final class JoyPairingView extends View {
     private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -13,23 +14,54 @@ final class JoyPairingView extends View {
     private final Shader[] lights = new Shader[2];
     private final Typeface bold = Typeface.create("sans-serif", Typeface.BOLD);
     private boolean permission;
-    boolean enabled;
+    private boolean enabled;
 
-    JoyPairingView(Context context) {
+    enum Action {
+        CONTINUE, SETTINGS, EXIT, IGNORE;
+
+        static Action forKey(int key, boolean settingsAvailable) {
+            switch (key) {
+                case KeyEvent.KEYCODE_BACK: return EXIT;
+                case KeyEvent.KEYCODE_DPAD_DOWN: return settingsAvailable ? SETTINGS : IGNORE;
+                case KeyEvent.KEYCODE_DPAD_CENTER:
+                case KeyEvent.KEYCODE_ENTER:
+                case KeyEvent.KEYCODE_BUTTON_A: return CONTINUE;
+                default: return IGNORE;
+            }
+        }
+    }
+
+    private boolean settingsAvailable() {
+        return android.os.Build.VERSION.SDK_INT >= 26 && !connected[0] && !connected[1] && !enabled;
+    }
+
+    Action action(int key) {
+        return Action.forKey(key, settingsAvailable());
+    }
+
+    private final int buttonColor, buttonText;
+    private boolean scoredRound;
+    private static final String SKIP = "跳过，进入无体感游戏";
+
+    JoyPairingView(Context context, int buttonColor, int buttonText) {
         super(context);
+        this.buttonColor = buttonColor;
+        this.buttonText = buttonText;
         setFocusable(true);
         p.setTextAlign(Paint.Align.CENTER);
         for (int i=0;i<2;i++) lights[i] = new RadialGradient(0,0,157,
                 (accents[i]&0xffffff)|0x52000000, accents[i]&0xffffff, Shader.TileMode.CLAMP);
     }
 
-    void update(boolean left, boolean right, boolean allowed, boolean bluetooth) {
+    void update(boolean left, boolean right, boolean allowed, boolean bluetooth, boolean scoredRound) {
+        this.scoredRound = scoredRound;
         permission = allowed;
         enabled = bluetooth;
         if (left && !connected[0]) landed[0] = SystemClock.uptimeMillis();
         if (right && !connected[1]) landed[1] = SystemClock.uptimeMillis();
         connected[0]=left;
         connected[1]=right;
+        setContentDescription(left || right ? "手柄已连接，按确认键继续" : SKIP);
         invalidate();
     }
 
@@ -53,23 +85,21 @@ final class JoyPairingView extends View {
         String help = !supported ? "连接 Joy-Con 2 需要 Android 8.0 或更高版本" : !permission ? "请在应用权限中允许访问附近的设备" : !enabled ? "请先打开电视蓝牙"
                 : both ? "双人已就绪，选择舞者后自动计分" : ready ? "可以直接开始，也可以长按另一只手柄的 SYNC 键加入"
                 : "长按 Joy-Con 2 侧面的 SYNC 键，直到指示灯闪烁";
+        if (!ready && scoredRound) help = "重新连接手柄可继续计分，跳过后本局成绩不会保存";
         label(c,help,480,111,17,0xffe3dff4,false);
         controller(c,0,now);
         controller(c,1,now);
-        if (!supported) {
-            label(c,"请按遥控器返回键退出",480,462,17,Color.WHITE,true);
-        } else if (ready || !enabled) {
-            p.setColor(0xffef287c);
-            c.drawRoundRect(375,440,585,488,24,24,p);
-            label(c,ready ? "按 SL 或 SR 继续" : "确认前往设置",480,471,18,Color.WHITE,true);
-        } else {
-            label(c,"正在搜索附近的手柄",480,462,17,Color.WHITE,true);
-            for(int i=0;i<3;i++){
-                p.setColor((now/340)%3==i ? Color.WHITE : 0x55ffffff);
-                c.drawCircle(466+i*14,482,3,p);
-            }
-        }
-        if (supported) label(c,"遥控器返回键退出",102,506,14,0xffcbc6dc,false);
+        p.setStyle(Paint.Style.FILL);
+        p.setColor(buttonColor);
+        c.drawRoundRect(326,429,634,477,24,24,p);
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeWidth(2);
+        p.setColor(Color.WHITE);
+        c.drawRoundRect(326,429,634,477,24,24,p);
+        label(c,ready ? "按 SL 或 SR 继续" : SKIP,480,460,19,buttonText,true);
+        String keys = "遥控器确认键继续  ·  返回键退出";
+        if (settingsAvailable()) keys += "  ·  按 ↓ 打开设置";
+        label(c,keys,480,510,15,0xffcbc6dc,false);
         c.restore();
         if (supported && isShown() && enabled && (!both || now-Math.max(landed[0],landed[1])<600))
             postInvalidateDelayed(33);

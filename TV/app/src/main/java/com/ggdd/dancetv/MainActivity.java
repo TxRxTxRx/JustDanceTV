@@ -2776,6 +2776,8 @@ public final class MainActivity extends Activity {
     private int selNextNo;
     private ImageView[] selCards;                        // 角色卡立绘
     private LinearLayout[] selCardChipBoxes;             // 每张角色卡内靠下的玩家胶囊容器（竖排，贴在人物上）
+    private TextView selectHeading;
+    private DanceMode roundMode = DanceMode.REMOTE;
     private Button selStartBtn;                          // 选角页开始按钮
     private Button selFavBtn;                            // 底部左侧"加入收藏/取消收藏"
 
@@ -3170,10 +3172,14 @@ public final class MainActivity extends Activity {
         }
     }
 
-    /** 播完：没挥手的槽记 E/X（失误 0 分），停止判定，显示评分页。 */
+    /** 无体感游玩不生成成绩、运动记录或结算页。 */
     private synchronized void finishGameAndScore() {
         if (!active) return;
 
+        if (roundMode == DanceMode.REMOTE) {
+            afterScore();
+            return;
+        }
         // 歌曲在挥动途中结束时保留最后一次有效起手。
         if (scoringActive) {
             for (int i=0; i<gameSlots.size() && i<gShaking.length; i++) {
@@ -8250,12 +8256,13 @@ public final class MainActivity extends Activity {
 
     private void tryStartSelect() {
         if (!inSelectScreen) return;
-        if (!hasSelPlayerOk()) return;
+        DanceMode mode = DanceMode.selection(joyConnected(), hasSelPlayerOk());
+        if (!mode.canStart()) return;
+        roundMode = mode;
         cancelSelectCountdown();
 
         // 在过场前更新玩家名单，避免前奏显示上一局的名牌。
         preparePlayers();
-        // 全曲随机走正常流程（选角→播放→评分页），评分页结束后才随机下一首，不跳过评分。
         // 保留选歌来源和光标位置，供播放结束后返回。
         inSelectScreen = false;
         // 从选角页确认开跳这一刻起进入游玩会话：未认领手柄的按键立即全部屏蔽。
@@ -8393,7 +8400,7 @@ public final class MainActivity extends Activity {
         if (selStartBtn == null) return;
         selRow = 1;
         selBottomFocus = 1;
-        if (!selStartBtn.isEnabled()) selStartBtn.setEnabled(true);
+        if (!selStartBtn.isEnabled()) return;
         Runnable grab = () -> {
             if (!inSelectScreen || selStartBtn == null || !selStartBtn.isEnabled()) return;
             if (!selStartBtn.hasFocus()) selStartBtn.requestFocus();
@@ -8428,7 +8435,6 @@ public final class MainActivity extends Activity {
         selFocus = (selectNumCoach - 1) / 2;
         selRow = 0;
         pendingEntrySrc = null; pendingEntryPid = -1;
-        registerJoyPlayers();
         screen(null);
         status.setVisibility(View.GONE);
         root.setBackgroundColor(Color.TRANSPARENT); // 选角页透出底层全屏游戏背景图
@@ -8475,12 +8481,12 @@ public final class MainActivity extends Activity {
             { topMargin = dp(-14); }
         });
         top.addView(songMeta, new LinearLayout.LayoutParams(0, -2, 1f));
-        TextView heading = text("选择舞者", 25);
-        heading.setTextColor(Color.WHITE);
-        heading.setShadowLayer(dp(5),0,dp(2),0x99000000);
-        heading.setTypeface(null, android.graphics.Typeface.BOLD);
-        heading.setGravity(Gravity.CENTER);
-        top.addView(heading, new LinearLayout.LayoutParams(dp(180), dp(62)));
+        selectHeading = text("", 25);
+        selectHeading.setTextColor(Color.WHITE);
+        selectHeading.setShadowLayer(dp(5),0,dp(2),0x99000000);
+        selectHeading.setTypeface(null, android.graphics.Typeface.BOLD);
+        selectHeading.setGravity(Gravity.CENTER);
+        top.addView(selectHeading, new LinearLayout.LayoutParams(dp(180), dp(62)));
         top.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
 
         // ===== 中部：教练立绘大图卡（可左右选、确认认领）=====
@@ -8603,7 +8609,7 @@ public final class MainActivity extends Activity {
         selStartBtn.setOnClickListener(v -> tryStartSelect());
 
         selBottomFocus = 0;
-        refreshSelectUi();
+        syncSelectionInput();
         startSelectHint(gen); // 提示先出来，图片在后台同时预加载
         startSelectCountdown(gen); // 全曲随机模式：启动15秒实时倒计时
 
@@ -9308,6 +9314,26 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void syncSelectionInput() {
+        // 配对遮罩打开时也可能有手柄断开，返回选角页前丢弃离线手柄的选择。
+        for (int i = selPlayers.size() - 1; i >= 0; i--) {
+            SelPlayer player = selPlayers.get(i);
+            if (JOY.equals(player.src) && !joyOnline[player.pid - 1]) selPlayers.remove(i);
+        }
+        registerJoyPlayers();
+        boolean remote = !joyConnected();
+        selectHeading.setText(remote ? "无体感游玩" : "选择舞者");
+        selRow = remote ? 1 : 0;
+        selBottomFocus = remote ? 1 : 0;
+        for (View card : selCardViews) {
+            card.setFocusable(!remote);
+            card.setClickable(!remote);
+        }
+        refreshSelectUi();
+        if (remote) focusSelStartBtn();
+        else refreshSelFocus();
+    }
+
     private void refreshSelectUi() {
         refreshSelChips();
         if (selFavBtn != null) {
@@ -9316,9 +9342,8 @@ public final class MainActivity extends Activity {
             selFavBtn.setBackground(new HeartButtonBackground(saved));
         }
 
-        boolean hasOk = hasSelPlayerOk();  // 有一张名牌按 OK 认领即可亮起开跳按钮
         if (selStartBtn != null) {
-            boolean canStart = hasOk;
+            boolean canStart = DanceMode.selection(joyConnected(), hasSelPlayerOk()).canStart();
             if (!canStart && selBottomFocus == 1) {
                 selBottomFocus = 0;
                 if (selRow == 1) selFavBtn.requestFocus();
@@ -9413,6 +9438,7 @@ public final class MainActivity extends Activity {
         restorePlayPos = false; // 新一轮点歌：清掉上次播放返回留下的恢复标记
         setMenuMusic(false);
         final int token = ++generation;
+        final boolean scored = roundMode == DanceMode.SCORED;
         prepareSongScreen(ref);
         work.execute(() -> {
             Ipk ipk = null;
@@ -9511,7 +9537,7 @@ public final class MainActivity extends Activity {
                 int slotsCoach = Math.max(1, Math.min(6, finalCoach)); // 评分槽按舞谱人数，最多6人（与选角卡上限一致）
                 ArrayList<ArrayList<ScoreSlot>> slots = new ArrayList<>();
                 for (int c = 0; c < slotsCoach; c++) slots.add(new ArrayList<>());
-                for (int i = 0; i < a.length(); i++) {
+                for (int i = 0; scored && i < a.length(); i++) {
                     JSONObject c = a.getJSONObject(i);
                     if (!"MotionClip".equals(c.optString("__class")) || c.optInt("IsActive", 1) == 0) continue;
                     int coach = c.optInt("CoachId", 0);
@@ -9598,18 +9624,10 @@ public final class MainActivity extends Activity {
                     images.resize(PICTURE_BUDGET);
                     ui.removeCallbacks(preloadTick);
                     ui.post(preloadTick);
-                    // 评分槽按【设备】建。
-                    // 每个认领设备取自己角色位的谱面副本，各自 grade 独立——两人选同一角色也各算各的分。
-                    // 名牌显示位（coach）与此解耦，仍贴在你选的人物身上。
-                    if (!roundPlayers.isEmpty()) preparePlayers();
+                    // 各玩家独立记录判定，即使选择同一舞者也不共用成绩。
                     gameSlots.clear();
-                    int scorePlayers = roundPlayers.isEmpty() ? finalSlots.size() : roundPlayers.size();
-                    for (int i = 0; i < scorePlayers; i++) {
-                        int srcCoach = 0;
-                        if (i < roundPlayers.size()) {
-                            int c = roundPlayers.get(i).coach;
-                            if (c >= 0 && c < finalSlots.size()) srcCoach = c;
-                        } else if (i < finalSlots.size()) srcCoach = i;
+                    for (RoundPlayer player : roundPlayers) {
+                        int srcCoach = player.coach < finalSlots.size() ? player.coach : 0;
                         ArrayList<ScoreSlot> copy = new ArrayList<>();
                         for (ScoreSlot s : finalSlots.get(srcCoach)) {
                             ScoreSlot n = new ScoreSlot();
@@ -9934,7 +9952,7 @@ public final class MainActivity extends Activity {
         fadeOutSongPreview(); // 歌曲已加载出来→此刻才淡出预览（400ms），不恢复BGM直接接游戏音乐
         playbackEnterMs = System.currentTimeMillis();
         // 运动计时起点：与播放页同步起算，暂停时累计扣除，结算时落一条运动记录。
-        workoutStartMs = playbackEnterMs;
+        workoutStartMs = roundMode == DanceMode.SCORED ? playbackEnterMs : 0;
         workoutPauseAccumMs = 0;
         workoutPauseStartMs = 0;
         // 多人运动HUD：进歌时按 pid 缓存每个玩家自己的档案卡（每帧只算公式不查卡库）。
@@ -10263,7 +10281,6 @@ public final class MainActivity extends Activity {
     private void beginSong() {
         if (!active || songStarted || audio == null) return;
         songStarted = true;
-        if (roundPlayers.isEmpty()) preparePlayers();
         songFadeStart = System.currentTimeMillis();
         // 前奏阶段的 logo/歌词淡入重绘到此结束，后续交给 vsync frameCallback。
         ui.removeCallbacks(introFrameTick);
@@ -10278,8 +10295,7 @@ public final class MainActivity extends Activity {
         audioClockMs = 0;   // 评分时间轴归零，判定线程从此缓存读位置
         Log.i(TAG, "AUDIO PROBE type=" + audio.getClass().getSimpleName() + " before start");
         audio.start();
-        // 主歌开始，评分判定从此刻起按音频播放位置对齐；纯欣赏模式不启用判定/评分
-        scoringActive = true;
+        scoringActive = roundMode == DanceMode.SCORED;
         // 用 vsync 帧回调驱动重绘，和屏幕刷新同步。
         Choreographer.getInstance().postFrameCallback(frameCallback);
         ui.removeCallbacks(preloadTick);
@@ -11214,6 +11230,7 @@ public final class MainActivity extends Activity {
     /** 每只已确认的手柄独占一个评分槽，两人可选择同一角色。 */
     private void preparePlayers() {
         roundPlayers.clear();
+        if (roundMode == DanceMode.REMOTE) return;
         int ci = 0;
         // 上界用 max(scoreNumCoach, selectNumCoach)：进歌过场早期 scoreNumCoach 可能还是上一首的旧值，
         // 而认领时 coach 已被 onPlayerSelect 限制 < selectNumCoach（本曲舞者数），取大者既不会漏掉本曲
@@ -11258,7 +11275,6 @@ public final class MainActivity extends Activity {
         }
     }
 
-    /** 遥控器提交一次模拟判定：给当前选中玩家按档位加分、显示判定词。档位系数 A10/B8/C6/D4/Y20/X0。 */
     private boolean controllerBack;
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
@@ -11485,7 +11501,17 @@ public final class MainActivity extends Activity {
         ui.postDelayed(() -> {
             stopPlayback();
             if (ref != null) {
-                inPlaySession = true; // 重播过场期间继续屏蔽未参赛手柄
+                boolean samePlayers = !roundPlayers.isEmpty();
+                for (RoundPlayer player : roundPlayers) {
+                    if (!joyOnline[player.pid - 1]) samePlayers = false;
+                }
+                roundMode = DanceMode.selection(joyConnected(), samePlayers);
+                if (!roundMode.canStart()) {
+                    selectScreen(ref);
+                    return;
+                }
+                if (roundMode == DanceMode.REMOTE) selPlayers.clear();
+                preparePlayers();
                 playSong(ref);
             } else returnToSongs();
         }, 220);
@@ -11881,7 +11907,7 @@ public final class MainActivity extends Activity {
         stopLongPressNav();
         lastBackPressMs = 0;
         pairingOverContent = true;
-        pairing = new JoyPairingView(this);
+        pairing = new JoyPairingView(this, theme.cAccent, readableOn(theme.cAccent));
         pairing.setClickable(true);
         pairing.setFocusable(false);
         pairing.setBackgroundColor(theme.roundInk);
@@ -11892,7 +11918,7 @@ public final class MainActivity extends Activity {
     private void showJoyPairing() {
         pendingNavFocus = -1;
         root = new LinearLayout(this);
-        pairing = new JoyPairingView(this);
+        pairing = new JoyPairingView(this, theme.cAccent, readableOn(theme.cAccent));
         root.addView(pairing, new LinearLayout.LayoutParams(-1,-1));
         installScreen(false);
         updatePairing();
@@ -11903,27 +11929,36 @@ public final class MainActivity extends Activity {
         android.bluetooth.BluetoothManager manager = getSystemService(android.bluetooth.BluetoothManager.class);
         boolean enabled = hasBtPermission() && manager != null && manager.getAdapter() != null
                 && manager.getAdapter().isEnabled();
-        pairing.update(joyOnline[0], joyOnline[1], hasBtPermission(), enabled);
+        pairing.update(joyOnline[0], joyOnline[1], hasBtPermission(), enabled,
+                inPlaySession && roundMode == DanceMode.SCORED);
     }
 
     private void pairingKey(int key) {
-        if (key == KeyEvent.KEYCODE_BACK) { finish(); return; }
-        if (key != KeyEvent.KEYCODE_DPAD_CENTER && key != KeyEvent.KEYCODE_ENTER && key != KeyEvent.KEYCODE_BUTTON_A) return;
-        updatePairing();
-        if (joyConnected()) {
-            if (pairingOverContent) {
-                ((ViewGroup)pairing.getParent()).removeView(pairing);
-                pairingOverContent = false;
-                pairing = null;
-                if (inSelectScreen) { registerJoyPlayers(); refreshSelectUi(); }
-                resumeForegroundMedia();
-            } else {
-                pairing = null;
-                workoutHomeScreen();
+        switch (pairing.action(key)) {
+            case EXIT: finish(); return;
+            case SETTINGS: openBluetoothSettings(); return;
+            case CONTINUE: break;
+            default: return;
+        }
+        if (pairingOverContent) {
+            ((ViewGroup)pairing.getParent()).removeView(pairing);
+            pairingOverContent = false;
+            pairing = null;
+            if (inSelectScreen) syncSelectionInput();
+            if (inPlaySession && !joyConnected()) {
+                scoringActive = false;
+                roundMode = DanceMode.REMOTE;
+                roundPlayers.clear();
+                selPlayers.clear();
+                gameSlots.clear();
+                scoreNumCoach = 0;
+                workoutStartMs = 0;
             }
-        } else if (!hasBtPermission() || !pairing.enabled) {
-            openBluetoothSettings();
-        } else startJoyInput();
+            resumeForegroundMedia();
+        } else {
+            pairing = null;
+            workoutHomeScreen();
+        }
     }
 
     private void openBluetoothSettings() {
@@ -11966,15 +12001,10 @@ public final class MainActivity extends Activity {
                     if (slot >= 0 && slot < gShaking.length) gShaking[slot] = false;
                     if (JOY.equals(pendingEntrySrc) && pendingEntryPid == pid) pendingEntrySrc = null;
                 }
-                if (inSelectScreen) {
-                    if (online) registerJoyPlayers();
-                    else {
-                        for (int i = selPlayers.size() - 1; i >= 0; i--) {
-                            SelPlayer player = selPlayers.get(i);
-                            if (JOY.equals(player.src) && player.pid == pid) selPlayers.remove(i);
-                        }
-                    }
-                    refreshSelectUi();
+                if (inSelectScreen) syncSelectionInput();
+                if (online && inPlaySession && roundMode == DanceMode.REMOTE && !backgrounded) {
+                    Toast.makeText(MainActivity.this, "手柄已连接，下一首可选择舞者并计分", Toast.LENGTH_SHORT).show();
+                    return;
                 }
                 if (!backgrounded) Toast.makeText(MainActivity.this,
                         (side == 0 ? "左手柄" : "右手柄") + (online ? "已连接" : "已断开，长按 SYNC 重新连接"),

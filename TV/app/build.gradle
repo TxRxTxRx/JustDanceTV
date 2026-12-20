@@ -1,0 +1,35 @@
+plugins { id 'com.android.application' }
+
+android {
+    buildFeatures { buildConfig true }
+    defaultConfig {
+        applicationIdSuffix ".github"
+    }
+    namespace 'com.ggdd.dancetv'
+    compileSdk 35
+    defaultConfig { applicationId 'com.ggdd.dancetv'; minSdk 23; targetSdk 28; versionCode 2000; versionName '2.0.0' }
+    // 保持与既有渠道安装包相同的签名。发布前另行核对证书指纹。
+    buildTypes {
+        debug {
+            if (project.hasProperty("legacyTest")) applicationIdSuffix ".legacy"
+        }
+        release {
+            debuggable false
+            signingConfig signingConfigs.debug
+        }
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
+}
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'com.vaadin.external.google:android-json:0.0.20131108.vaadin1'
+    implementation 'com.squareup.okhttp3:okhttp:3.12.13'
+    implementation 'eu.agno3.jcifs:jcifs-ng:2.1.10'
+    // Jetpack Media3 ExoPlayer（硬件解码优先 + 软解回退）
+    def media3 = '1.4.1'
+    implementation "androidx.media3:media3-exoplayer:$media3"
+    implementation "androidx.media3:media3-datasource:$media3"
+    implementation "androidx.media3:media3-decoder:$media3"
+}

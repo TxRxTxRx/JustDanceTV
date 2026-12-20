@@ -278,7 +278,6 @@ public final class MainActivity extends Activity {
     private boolean inCrashLog;                 // 当前在崩溃日志页
     private java.util.ArrayList<Button> crashButtons = new java.util.ArrayList<>();
     private int crashFocus = 0;
-    private String scanUser = "", scanPass = ""; // 扫描时填的账号密码，供需要认证的共享预填
     private boolean bgmOn() {
         return getSharedPreferences(PREF_BGM,0).getBoolean(KEY_BGM_ON,true);
     }
@@ -335,7 +334,7 @@ public final class MainActivity extends Activity {
             if (next != null) next.run();
         } else {
             Toast.makeText(this, "未获得存储权限，无法读取本地文件夹", Toast.LENGTH_LONG).show();
-            if (next != null) settings(false);
+            if (next != null) librarySettings();
         }
     }
 
@@ -496,7 +495,6 @@ public final class MainActivity extends Activity {
     private int pictoRawH;     // 固定基准：pictogram 原始纹理高度（裁剪前画布统一），不随加载顺序变化
 
     private String[] cachedCreds;
-    private int scanGeneration;
     private ArrayList<SongRef> currentRefs;
     private ArrayList<SongRef> allRefs;    // 完整曲库（收藏页不被筛选后的列表覆盖）
     private String currentLabel;
@@ -744,12 +742,6 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private static boolean isPackage(String name) {
-        if (name == null) return false;
-        String n = name.toLowerCase(Locale.ROOT);
-        return n.endsWith(".ipk") || n.endsWith(".jdtv");
-    }
-
     /** 判断路径是否命中 skin/任意主题名/bgm.mp3 或 skin/bgm.mp3（大小写不敏感，兼容反斜杠）。 */
     private static boolean isBgmPath(String path) {
         if (path == null) return false;
@@ -859,17 +851,11 @@ public final class MainActivity extends Activity {
                     saveLocalSource(result[0]);
                     try { ShareConfig.save(MainActivity.this, "", "", ""); } catch (Exception ignored) {}
                 }
-                String localPath = loadLocalSource();
-                if (localPath != null && !localPath.isEmpty()) {
-                    cachedCreds = new String[]{localPath, "", ""};
-                    connect(localPath, "", "", true);
-                } else if (result != null && result[0] != null && result[0].startsWith("smb://")
-                        && !result[0].isEmpty()) {
-                    cachedCreds = result;
-                    connect(result[0], result[1], result[2], true);
+                cachedCreds = LibraryStartup.savedSource(loadLocalSource(), result);
+                if (cachedCreds == null) {
+                    librarySettings();
                 } else {
-                    cachedCreds = result;
-                    discover("", "", true);
+                    connect(cachedCreds[0], cachedCreds[1], cachedCreds[2], true);
                 }
             });
         });
@@ -1163,7 +1149,7 @@ public final class MainActivity extends Activity {
         root = null; // 加载画面没有可聚焦控件
     }
 
-    private boolean startupHomePending = true; // 启动后首次曲库就绪时切到运动记录首页
+    private boolean startupHomePending = true; // 首次加载曲库后进入手柄配对页
 
     /** 等启动封面显示满指定时长，再载入曲库。首次载入后进入手柄配对页。 */
     private void afterLaunch(Runnable go) {
@@ -2303,7 +2289,7 @@ public final class MainActivity extends Activity {
         page.option(SettingsIcon.Kind.SCREEN,"画面与提示",null,"更换主题，调整舞步提示大小和歌词颜色。",this::uiSettings);
         int songs = allRefs == null ? 0 : allRefs.size();
         page.option(SettingsIcon.Kind.LIBRARY,"我的曲库",songs > 0 ? songs + " 首" : null,
-                "添加歌曲来源，或刷新曲库查找新歌。",() -> settings(false));
+                "添加歌曲来源，或刷新曲库查找新歌。",this::librarySettings);
         page.option(SettingsIcon.Kind.GAMEPAD,"手柄设置",joyStatus(),"连接 Joy-Con 2，测试体感或调整振动反馈。",this::joySettings);
         page.option(SettingsIcon.Kind.OPTIONS,"高级设置",null,"调整播放兼容性，查看设备信息或管理数据。",this::advancedSettings);
         page.option(SettingsIcon.Kind.HOME,"返回游戏","","回到首页继续跳舞。",() -> { homeReturnNavIdx = 6; workoutHomeScreen(); });
@@ -3568,10 +3554,11 @@ public final class MainActivity extends Activity {
         focusNextFrame(back);
     }
 
-    private void settings(boolean first) {
+    private void librarySettings() {
         stopPlayback();
         atHome = true;
-        OptionsPage page = new OptionsPage(first ? "选择曲库来源" : "我的曲库",this::settingsMenu);
+        OptionsPage page = new OptionsPage(startupHomePending ? "选择曲库位置" : "我的曲库",
+                startupHomePending ? null : this::settingsMenu);
         boolean canScan = cachedCreds != null && cachedCreds.length >= 3 && cachedCreds[0] != null
                 && (cachedCreds[0].startsWith("smb://") || cachedCreds[0].startsWith("file://"));
         if (canScan) {
@@ -3580,15 +3567,15 @@ public final class MainActivity extends Activity {
                 connect(cachedCreds[0], cachedCreds[1], cachedCreds[2], false);
             });
         }
-        page.option(SettingsIcon.Kind.LIBRARY,"局域网共享",null,"连接同一网络中电脑或存储设备的共享文件夹。",this::gameFileLan);
-        page.option(SettingsIcon.Kind.LIBRARY,"本地文件夹",null,"选择电视内部存储中的曲库文件夹。",() -> withStorage(() -> browseLocalDir(android.os.Environment.getExternalStorageDirectory())));
         page.option(SettingsIcon.Kind.LIBRARY,"移动存储",null,"选择 U 盘或移动硬盘中的曲库文件夹。",() -> withStorage(() -> browseStorageRoots(true)));
+        page.option(SettingsIcon.Kind.LIBRARY,"本地文件夹",null,"选择电视内部存储中的曲库文件夹。",() -> withStorage(() -> browseLocalDir(android.os.Environment.getExternalStorageDirectory())));
+        page.option(SettingsIcon.Kind.LIBRARY,"局域网共享",null,"查找同一网络中电脑或 NAS 上的共享文件夹。",() -> discover("", ""));
         if (canScan) page.option(SettingsIcon.Kind.OPTIONS,"曲库维护",null,"查看扫描结果，排查缺少歌曲的问题。",this::libraryMaintenance);
         page.show();
     }
 
     private void libraryMaintenance() {
-        OptionsPage page = new OptionsPage("曲库维护",() -> settings(false));
+        OptionsPage page = new OptionsPage("曲库维护",this::librarySettings);
         if (cachedCreds != null && cachedCreds.length >= 3) {
             page.option(SettingsIcon.Kind.REFRESH,"重新扫描全部歌曲",null,"刷新后仍缺少歌曲时使用，扫描可能需要几分钟。",() -> {
                 inSettingsSub = false;
@@ -3614,26 +3601,18 @@ public final class MainActivity extends Activity {
         Button scan = button("扫描局域网共享");
         root.addView(scan);
         root.addView(path); root.addView(user); root.addView(pass);
-        Button save = button("连接并使用");
+        Button save = button("打开共享文件夹");
         Button back = button("返回");
         root.addView(save); root.addView(back);
-        back.setOnClickListener(v -> settings(false));
+        back.setOnClickListener(v -> librarySettings());
         scan.requestFocus();
         scan.setOnClickListener(v -> discover(user.getText().toString().trim(),
-                pass.getText().toString(), false));
+                pass.getText().toString()));
         save.setOnClickListener(v -> {
             String url = path.getText().toString().trim().replace('\\', '/');
             if (!url.endsWith("/")) url += "/";
-            if (!url.startsWith("smb://")) { status.setText("地址必须以 smb:// 开头"); return; }
-            final String target = url, u = user.getText().toString(), p = pass.getText().toString();
-            status.setText("正在保存并连接…");
-            work.execute(() -> {
-                try {
-                    ShareConfig.save(MainActivity.this, target, u, p);
-                    clearLocalSource();   // 改用 NAS 后清掉本地源，避免下次又自动连回 U 盘
-                } catch (Exception e) { error("保存凭据失败", e); return; }
-                ui.post(() -> { cachedCreds = new String[]{target, u, p}; connect(target, u, p, false); });
-            });
+            if (!url.matches("smb://[^/]+/.*")) { status.setText("请输入共享地址，例如 smb://服务器/共享名/"); return; }
+            openShare(url, user.getText().toString().trim(), pass.getText().toString());
         });
     }
 
@@ -3668,13 +3647,13 @@ public final class MainActivity extends Activity {
                 row.setPadding(dp(14), dp(10), dp(14), dp(10));
                 row.setBackground(rowSelector());
                 row.addView(text(storageLabel(f), 19));
-                row.addView(text(f.getAbsolutePath(), 13));
+                row.addView(text(f.getName(), 13));
                 return row;
             }
         };
         Button back = button("返回");
         root.addView(back);
-        back.setOnClickListener(v -> settings(false));
+        back.setOnClickListener(v -> librarySettings());
         ListView list = new ListView(this);
         list.setAdapter(adapter);
         list.setSelector(new ColorDrawable(Color.TRANSPARENT));
@@ -3683,8 +3662,10 @@ public final class MainActivity extends Activity {
         list.setOnItemClickListener((p, view, position, id) -> browseLocalDir(roots.get(position)));
         root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
         if (roots.isEmpty()) {
-            status.setText(removableOnly ? "未检测到可读取的移动存储，请检查设备连接。" : "没有可读取的存储设备。");
-            back.requestFocus();
+            status.setText(removableOnly ? "未检测到移动存储设备。请插入 U 盘或移动硬盘，确认供电正常后重新检测。" : "没有可读取的存储设备，请检查设备连接和存储权限。");
+            Button retry = button("重新检测", () -> browseStorageRoots(removableOnly));
+            root.addView(retry, root.indexOfChild(back));
+            retry.requestFocus();
         } else list.requestFocus();
     }
 
@@ -3775,127 +3756,171 @@ public final class MainActivity extends Activity {
         return String.format(Locale.ROOT, "%.1f TB", bytes / 1073741824.0 / 1024);
     }
 
-    /**
-     * 应用内目录浏览器：用 File API 逐级浏览本地目录，选中曲库根目录。
-     * 完全不依赖系统文件选择器 / DocumentsUI，任何品牌电视都能用。
-     */
-    private void browseLocalDir(final File dir) {
-        screen("选择曲库文件夹");
-        File effectiveRoot = guessLibraryRoot(dir);
-        String hint = "当前文件夹：" + dir.getAbsolutePath();
-        if (!effectiveRoot.equals(dir)) hint += "　将使用上级文件夹：" + effectiveRoot.getAbsolutePath();
-        status.setText(hint);
-        final ArrayList<File> dirs = new ArrayList<>();
-        File[] all = dir.listFiles();
-        if (all != null) {
-            java.util.Arrays.sort(all, (a, b) -> String.CASE_INSENSITIVE_ORDER.compare(a.getName(), b.getName()));
-            for (File f : all) if (f.isDirectory() && !f.getName().startsWith(".")) dirs.add(f);
-        }
-        final File parent = dir.getParentFile();
-
-        Button useHere = button("连接并使用");
-        root.addView(useHere);
-        Button up = button(parent != null ? "返回上级目录 ▲" : "返回上级目录（已在根）");
-        Button toRoots = button("选择其他存储设备");
-        Button toSettings = button("返回");
-        LinearLayout nav = new LinearLayout(this);
-        nav.setOrientation(LinearLayout.HORIZONTAL);
-        nav.addView(up);
-        nav.addView(toRoots);
-        nav.addView(toSettings);
-        root.addView(nav);
-
-        final BaseAdapter adapter = new BaseAdapter() {
-            public int getCount() { return dirs.size(); }
-            public Object getItem(int p) { return dirs.get(p); }
-            public long getItemId(int p) { return p; }
-            public View getView(int p, View cv, ViewGroup par) {
-                LinearLayout row = new LinearLayout(MainActivity.this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setPadding(dp(14), dp(10), dp(14), dp(10));
-                row.setBackground(rowSelector());
-                TextView t = text(dirs.get(p).getName(), 18);
-                row.addView(t);
-                return row;
-            }
-        };
-        ListView list = new ListView(this);
-        list.setAdapter(adapter);
-        list.setSelector(new ColorDrawable(Color.TRANSPARENT));
-        list.setFocusable(true);
-        list.setItemsCanFocus(false);
-        // ListView(itemsCanFocus=false)在列表顶部会吞掉 DPAD_UP，
-        // 焦点跳不回上方"返回上级目录/选择其他存储设备/返回"行。显式指定焦点出入口，
-        // 并在顶部 UP 时主动把焦点交回 nav 行（根目录时 up 被禁用，改交 toRoots）。
-        final View navUpTarget = (parent != null) ? up : toRoots;
-        if (navUpTarget.getId() == View.NO_ID) navUpTarget.setId(View.generateViewId());
-        if (list.getId() == View.NO_ID) list.setId(View.generateViewId());
-        list.setNextFocusUpId(navUpTarget.getId());
-        up.setNextFocusDownId(list.getId());
-        toRoots.setNextFocusDownId(list.getId());
-        toSettings.setNextFocusDownId(list.getId());
-        list.setOnKeyListener((v, keyCode, event) -> {
-            if (event.getAction() == KeyEvent.ACTION_DOWN
-                    && keyCode == KeyEvent.KEYCODE_DPAD_UP
-                    && list.getSelectedItemPosition() <= 0) {
-                navUpTarget.requestFocus();
-                return true;
-            }
-            return false;
-        });
-        list.setOnItemClickListener((p, view, position, id) -> browseLocalDir(dirs.get(position)));
-        root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
-
-        useHere.setOnClickListener(v -> {
-            if (!effectiveRoot.isDirectory() || !effectiveRoot.canRead()) {
-                status.setText("无法读取曲库文件夹，请检查设备连接和存储权限。");
-                return;
-            }
-            String target = "file://" + effectiveRoot.getAbsolutePath();
-            saveLocalSource(target);          // 本地路径单独存，不覆盖 SMB 凭据
-            cachedCreds = new String[]{target, "", ""};
-            connect(target, "", "", false);
-        });
-        up.setEnabled(parent != null);
-        up.setOnClickListener(v -> { if (parent != null) browseLocalDir(parent); });
-        toRoots.setOnClickListener(v -> browseStorageRoots(false));
-        toSettings.setOnClickListener(v -> settings(false));
-        if (dirs.isEmpty()) useHere.requestFocus(); else list.requestFocus();
+    private void browseLocalDir(File folder) {
+        String label = folder.equals(android.os.Environment.getExternalStorageDirectory())
+                ? "内部存储" : "移动存储 / " + folder.getName();
+        new FolderBrowser("", "").open(LibraryFolder.local(folder, label), false);
     }
 
-    private void discover(String user, String password, boolean first) {
+    private final class FolderBrowser {
+        final String user, password;
+        LibraryFolder current;
+        java.util.concurrent.Future<?> task;
+
+        FolderBrowser(String user, String password) {
+            this.user = user;
+            this.password = password;
+        }
+
+        void back() {
+            if (task != null) task.cancel(true);
+            if (current.parent == null) librarySettings();
+            else open(current.parent, false);
+        }
+
+        void open(LibraryFolder folder, boolean recursive) {
+            current = folder;
+            screen("选择曲库文件夹");
+            final LinearLayout page = root;
+            page.setTag(this);
+            status.setSingleLine(true);
+            status.setEllipsize(TextUtils.TruncateAt.START);
+            status.setText(folder.label);
+            TextView hint = text(recursive ? "正在检查子文件夹…" : "正在查找曲包…", 17);
+            hint.setPadding(0, dp(6), 0, dp(12));
+            page.addView(hint);
+            Button cancel = button("返回", this::back);
+            page.addView(cancel);
+            cancel.requestFocus();
+            task = work.submit(() -> {
+                try {
+                    LibraryFolder.Preview preview = folder.inspect(recursive);
+                    ui.post(() -> {
+                        if (root != page) return;
+                        page.removeView(cancel);
+                        render(folder, preview, hint, recursive);
+                    });
+                } catch (IOException | SecurityException e) {
+                    ui.post(() -> {
+                        if (root != page) return;
+                        hint.setText(folder.local != null ? "无法读取文件夹，请检查设备连接和存储权限。"
+                                : "无法读取共享文件夹，请检查网络、账号和读取权限。");
+                        Button retry = button("重新检测", () -> open(folder, recursive));
+                        page.addView(retry, page.indexOfChild(cancel));
+                        retry.requestFocus();
+                        if (folder.remote != null) page.addView(button("手动输入", MainActivity.this::gameFileLan));
+                    });
+                }
+            });
+        }
+
+        void render(LibraryFolder folder, LibraryFolder.Preview preview, TextView hint, boolean recursive) {
+            ArrayList<LibraryFolder> dirs = preview.folders;
+            String message;
+            Button load = null;
+            if (preview.canLoad()) {
+                message = "已找到 " + preview.packages + " 个曲包，按确认键加载曲库。";
+                load = button("加载曲库");
+                load.setBackground(navBackground(true));
+                load.setTextColor(navTextColors(true));
+                if (!folder.uri().equals(preview.target)) message += "  将使用上一级曲库目录。";
+                load.setOnClickListener(v -> load(folder, preview.target, hint));
+                root.addView(load);
+            } else if (dirs.isEmpty()) {
+                message = "这里没有曲包。请返回并选择存放 .ipk 或 .jdtv 文件的文件夹。";
+            } else if (recursive) {
+                message = "未找到曲包，请检查曲库所在位置。";
+            } else {
+                message = "请打开存放曲包的文件夹，或选择「检查子文件夹」。";
+            }
+            if (preview.incomplete) message += "  部分子文件夹无法读取。";
+            hint.setText(message);
+            LinearLayout nav = new LinearLayout(MainActivity.this);
+            root.addView(nav);
+            Button back = button(folder.parent == null ? "返回曲库位置" : "返回上级目录", this::back);
+            nav.addView(back);
+            if (!dirs.isEmpty() && !recursive) {
+                nav.addView(button("检查子文件夹", () -> open(folder, true)));
+            } else if (!preview.canLoad() || preview.incomplete) {
+                nav.addView(button("重新检测", () -> open(folder, recursive)));
+            }
+            if (folder.local != null)
+                nav.addView(button("选择其他存储设备", () -> browseStorageRoots(false)));
+            if (folder.parent != null) nav.addView(button("返回曲库位置", MainActivity.this::librarySettings));
+            if (dirs.isEmpty()) {
+                (load != null ? load : back).requestFocus();
+                return;
+            }
+            ListView list = new ListView(MainActivity.this);
+            list.setSelector(new ColorDrawable(Color.TRANSPARENT));
+            list.setAdapter(new BaseAdapter() {
+                public int getCount() { return dirs.size(); }
+                public Object getItem(int i) { return dirs.get(i); }
+                public long getItemId(int i) { return i; }
+                public View getView(int i, View old, ViewGroup parent) {
+                    TextView row = text(dirs.get(i).name, 18);
+                    row.setPadding(dp(14), dp(10), dp(14), dp(10));
+                    row.setBackground(rowSelector());
+                    return row;
+                }
+            });
+            list.setOnItemClickListener((p,v,i,id) -> open(dirs.get(i), false));
+            list.setId(View.generateViewId());
+            for (int i = 0; i < nav.getChildCount(); i++) nav.getChildAt(i).setNextFocusDownId(list.getId());
+            list.setOnKeyListener((v,key,event) -> {
+                if (key != KeyEvent.KEYCODE_DPAD_UP || event.getAction() != KeyEvent.ACTION_DOWN
+                        || list.getSelectedItemPosition() > 0) return false;
+                return back.requestFocus();
+            });
+            root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+            (load != null ? load : list).requestFocus();
+        }
+
+        void load(LibraryFolder folder, String target, TextView hint) {
+            if (folder.local != null && (!folder.local.isDirectory() || !folder.local.canRead())) {
+                hint.setText("无法读取曲库文件夹，请检查设备连接和存储权限。");
+                return;
+            }
+            if (folder.local != null) {
+                saveLocalSource(target);
+                cachedCreds = new String[]{target, "", ""};
+                connect(target, "", "", false);
+                return;
+            }
+            final View page = root;
+            hint.setText("正在加载曲库…");
+            work.execute(() -> {
+                try {
+                    ShareConfig.save(MainActivity.this, target, user, password);
+                    clearLocalSource();
+                } catch (Exception e) {
+                    ui.post(() -> { if (root == page) hint.setText("无法保存共享设置，请重试。"); });
+                    return;
+                }
+                ui.post(() -> {
+                    if (root != page) return;
+                    cachedCreds = new String[]{target, user, password};
+                    connect(target, user, password, false);
+                });
+            });
+        }
+    }
+
+    private void discover(String user, String password) {
         stopPlayback();
         atHome = true;
         inSettingsSub = true;
-        scanUser = user == null ? "" : user;
-        scanPass = password == null ? "" : password;
-        final int token = ++scanGeneration;
-        screen("舞力全开TV版 · 发现共享");
-        status.setText(first ? "首次使用：正在自动查找局域网共享…" : "正在查找局域网共享…");
+        screen("局域网共享");
+        final View scanPage = root;
+        status.setText("正在查找局域网共享…");
         Button rescan = button("重新扫描");
-        Button manual = button(first ? "选择曲库位置" : "手动输入");
+        Button manual = button("手动输入");
         Button back = button("返回");
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.addView(rescan); bar.addView(manual); bar.addView(back);
         root.addView(bar);
-        back.setOnClickListener(v -> settings(false));
-        // 原常驻 5 行文字在 NAS 扫出多个共享时会把 ListView 挤到只剩一行、滚动区极矮。
-        if (first) {
-            ui.post(() -> {
-                try {
-                    gameDialog("第一次使用",
-                            "请选择曲库所在的位置。\n"
-                                    + "电视内部存储选「本地文件夹」。\n"
-                                    + "U 盘或移动硬盘选「移动存储」。\n"
-                                    + "电脑或 NAS 选「局域网共享」。\n"
-                                    + "选择存放曲包的文件夹，或 songs 的上级文件夹。", null,
-                            new String[]{"去选择曲库位置", "知道了"},
-                            new Runnable[]{ () -> settings(true), null });
-                } catch (Exception ignored) {}
-            });
-        }
-
+        back.setOnClickListener(v -> librarySettings());
         final ArrayList<SmbDiscovery.Share> shares = new ArrayList<>();
         final BaseAdapter shareAdapter = new BaseAdapter() {
             public int getCount() { return shares.size(); }
@@ -3923,17 +3948,17 @@ public final class MainActivity extends Activity {
         list.setOnItemClickListener((parent, view, position, id) ->
                 selectShare(shares.get(position), user, password));
         root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
-        rescan.setOnClickListener(v -> discover(user, password, false));
-        manual.setOnClickListener(v -> settings(first));
-        list.requestFocus();
+        rescan.setOnClickListener(v -> discover(user, password));
+        manual.setOnClickListener(v -> gameFileLan());
+        manual.requestFocus();
 
         work.execute(() -> SmbDiscovery.scan(user, password, new SmbDiscovery.Listener() {
             public void progress(String message) {
-                ui.post(() -> { if (token == scanGeneration) status.setText(message); });
+                ui.post(() -> { if (root == scanPage) status.setText(message); });
             }
             public void found(SmbDiscovery.Share share) {
                 ui.post(() -> {
-                    if (token != scanGeneration) return;
+                    if (root != scanPage) return;
                     shares.add(share);
                     shareAdapter.notifyDataSetChanged();
                     if (shares.size() == 1) list.requestFocus();
@@ -3941,10 +3966,9 @@ public final class MainActivity extends Activity {
             }
             public void done(int hosts, int count) {
                 ui.post(() -> {
-                    if (token != scanGeneration) return;
+                    if (root != scanPage) return;
                     status.setText(count == 0
-                            ? (first ? "未自动发现共享。请点「选择曲库位置」指定曲库；若用 NAS，请确认已开机且与电视在同一局域网。"
-                                     : "未发现共享，请点“手动输入”或确认服务器已开启。")
+                            ? "未找到共享文件夹。请检查设备和网络，或选择「手动输入」。"
                             : "找到 " + count + " 个共享（" + hosts + " 台设备），用遥控器选择。");
                 });
             }
@@ -3952,153 +3976,30 @@ public final class MainActivity extends Activity {
     }
 
     private void selectShare(SmbDiscovery.Share share, String user, String password) {
-        if (share.needsAuth) {
-            // 需要认证：直接在当前流程弹出用户名/密码输入（预填扫描时填的），
-            // 确认后用该凭据下钻并保存，不用返回设置表单二次输入。
-            promptSmbLogin(share);
+        if (!share.needsAuth) {
+            openShare(share.url, user, password);
             return;
         }
-        CIFSContext ctx = SingletonContext.getInstance().withCredentials(
-                new NtlmPasswordAuthenticator(null, user, password));
+        screen("登录共享文件夹");
+        status.setText("请输入访问「" + share.title() + "」的账号和密码。选择「加载曲库」后会保存登录信息。");
+        EditText login = field("用户名", user, false);
+        EditText secret = field("密码", password, true);
+        root.addView(login);
+        root.addView(secret);
+        root.addView(button("打开共享文件夹", () ->
+                openShare(share.url, login.getText().toString().trim(), secret.getText().toString())));
+        root.addView(button("返回", () -> discover(user, password)));
+        login.requestFocus();
+    }
+
+    private void openShare(String url, String user, String password) {
         try {
-            browseSmbDir(new SmbFile(share.url, ctx), ctx, user, password);
-        } catch (Exception e) {
-            status.setText("打开共享失败：" + e.getMessage());
+            CIFSContext ctx = SingletonContext.getInstance().withCredentials(
+                    new NtlmPasswordAuthenticator(null, user, password));
+            new FolderBrowser(user, password).open(LibraryFolder.remote(new SmbFile(url, ctx)), false);
+        } catch (IOException e) {
+            status.setText("无法打开共享文件夹，请检查共享地址。");
         }
-    }
-
-    /** 需要认证的共享：就地输入用户名密码，确认后保存凭据并进入子目录浏览。 */
-    private void promptSmbLogin(final SmbDiscovery.Share share) {
-        screen("游戏文件设置 · NAS 登录");
-        status.setText("共享「" + share.title() + "」需要用户名密码。输入后自动记住，下次不用再填。");
-        final EditText user = field("用户名", scanUser, false);
-        final EditText pass = field("密码", scanPass, true);
-        root.addView(user); root.addView(pass);
-        Button ok = button("确认并进入目录");
-        Button back = button("返回");
-        root.addView(ok); root.addView(back);
-        ok.requestFocus();
-        back.setOnClickListener(v -> discover(scanUser, scanPass, false));
-        ok.setOnClickListener(v -> {
-            final String u = user.getText().toString().trim();
-            final String p = pass.getText().toString();
-            scanUser = u; scanPass = p;
-            status.setText("正在验证并进入…");
-            work.execute(() -> {
-                try { ShareConfig.save(MainActivity.this, share.url, u, p); clearLocalSource(); }
-                catch (Exception e) { ui.post(() -> status.setText("保存凭据失败：" + e.getMessage())); return; }
-                final CIFSContext ctx = SingletonContext.getInstance().withCredentials(
-                        new NtlmPasswordAuthenticator(null, u, p));
-                ui.post(() -> {
-                    try { browseSmbDir(new SmbFile(share.url, ctx), ctx, u, p); }
-                    catch (Exception e) { status.setText("打开共享失败：" + e.getMessage()); }
-                });
-            });
-        });
-    }
-
-    private static String trimmed(String s) {
-        if (s == null) return "";
-        String r = s;
-        while (r.endsWith("/")) r = r.substring(0, r.length() - 1);
-        return r;
-    }
-
-    /** SMB 目录浏览器：逐级下钻共享子目录，选中曲库根目录后连接。 */
-    private void browseSmbDir(final SmbFile dir, final CIFSContext ctx,
-                              final String user, final String password) {
-        screen("局域网 · 选择曲库目录");
-        final String path = dir.getPath();
-        status.setText("当前：" + path + "　（请选择曲库根目录或存放 IPK 的文件夹）");
-        final ArrayList<SmbFile> dirs = new ArrayList<>();
-        work.execute(() -> {
-            final ArrayList<String> names = new ArrayList<>();
-            try {
-                SmbFile[] all = dir.listFiles();
-                if (all != null) {
-                    java.util.Arrays.sort(all, (a, b) -> String.CASE_INSENSITIVE_ORDER.compare(a.getName(), b.getName()));
-                    for (SmbFile f : all) {
-                        try {
-                            if (f.isDirectory()) { String n = trimmed(f.getName()); if (!n.isEmpty() && !n.startsWith(".")) { dirs.add(f); names.add(n); } }
-                        } catch (Exception ignored) {}
-                    }
-                }
-            } catch (Exception ignored) {}
-            ui.post(() -> renderSmbBrowser(dir, dirs, ctx, user, password));
-        });
-    }
-
-    private void renderSmbBrowser(final SmbFile here, final ArrayList<SmbFile> dirs, final CIFSContext ctx,
-                                  final String user, final String password) {
-        Button useHere = button("连接并使用");
-        root.addView(useHere);
-        Button backSettings = button("返回");
-        root.addView(backSettings);
-        backSettings.setOnClickListener(v -> settings(false));
-        try {
-            String pp = here.getParent();
-            if (pp != null && !trimmed(pp).isEmpty() && !trimmed(pp).equals(trimmed(here.getPath()))) {
-                final SmbFile parent = new SmbFile(pp, ctx);
-                Button up = button("返回上级目录 ▲");
-                root.addView(up);
-                up.setOnClickListener(v -> browseSmbDir(parent, ctx, user, password));
-            }
-        } catch (Exception ignored) {}
-        final BaseAdapter adapter = new BaseAdapter() {
-            public int getCount() { return dirs.size(); }
-            public Object getItem(int p) { return dirs.get(p); }
-            public long getItemId(int p) { return p; }
-            public View getView(int p, View cv, ViewGroup par) {
-                LinearLayout row = new LinearLayout(MainActivity.this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setPadding(dp(14), dp(10), dp(14), dp(10));
-                row.setBackground(rowSelector());
-                row.addView(text(trimmed(dirs.get(p).getName()), 18));
-                return row;
-            }
-        };
-        ListView list = new ListView(this);
-        list.setAdapter(adapter);
-        list.setSelector(new ColorDrawable(Color.TRANSPARENT));
-        list.setFocusable(true);
-        list.setItemsCanFocus(false);
-        list.setOnItemClickListener((p, view, position, id) -> browseSmbDir(dirs.get(position), ctx, user, password));
-        root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
-        if (dirs.isEmpty()) {
-            status.setText("此目录列不出子文件夹。若 NAS 需要登录，请点“返回”填写用户名密码后重新扫描；"
-                    + "若此目录就是曲库根，直接按“确认使用此选项”。");
-        }
-        useHere.setOnClickListener(v -> {
-            // 防呆：NAS 上也会多选一层进到 songs/，自动回到它的父目录
-            SmbFile chosen = here;
-            try {
-                boolean hasSongs = false, hasList = false;
-                for (SmbFile d : dirs) {
-                    String n = trimmed(d.getName());
-                    if (n.equalsIgnoreCase("songs")) hasSongs = true;
-                    if (n.equalsIgnoreCase("list")) hasList = true;
-                }
-                if (!hasSongs && !hasList && trimmed(here.getName()).equalsIgnoreCase("songs")) {
-                    String pp = here.getParent();
-                    if (pp != null && !trimmed(pp).isEmpty() && !trimmed(pp).equals(trimmed(here.getPath()))) {
-                        chosen = new SmbFile(pp, ctx);
-                        Toast.makeText(MainActivity.this, "已自动修正曲库目录为上级：" + chosen.getPath(), Toast.LENGTH_LONG).show();
-                    }
-                }
-            } catch (Exception ignored) {}
-            String target = chosen.getPath();
-            if (!target.endsWith("/")) target += "/";
-            final String t = target;
-            status.setText("正在保存并连接…");
-            work.execute(() -> {
-                try {
-                    ShareConfig.save(MainActivity.this, t, user, password);
-                    clearLocalSource();   // 改用 NAS 后清掉本地源
-                } catch (Exception e) { ui.post(() -> status.setText("保存失败：" + e.getMessage())); return; }
-                ui.post(() -> { cachedCreds = new String[]{t, user, password}; connect(t, user, password, false); });
-            });
-        });
-        if (dirs.isEmpty()) useHere.requestFocus(); else list.requestFocus();
     }
 
     // Indexed libraries keep their songs/ import path. Loose IPKs at the root are scanned separately.
@@ -4331,19 +4232,19 @@ public final class MainActivity extends Activity {
 
     /** IPK 相对路径（相对曲库根，如 songs/xxx.ipk）集合：本机 File 源。 */
     private void collectPkgPathsFile(File dir, String sub, java.util.Set<String> out, int depth) {
-        if (depth > 8) return;
+        if (depth > LibraryFolder.MAX_DEPTH) return;
         File[] list = dir.listFiles();
         if (list == null) return;
         for (File f : list) {
             String rel = sub.isEmpty() ? f.getName() : sub + "/" + f.getName();
             if (f.isDirectory()) collectPkgPathsFile(f, rel, out, depth + 1);
-            else if (isPackage(f.getName())) out.add(rel);
+            else if (LibraryFolder.isPackage(f.getName())) out.add(rel);
         }
     }
 
     /** IPK 相对路径集合：SMB 源。 */
     private void collectPkgPathsSmb(SmbFile dir, String sub, java.util.Set<String> out, int depth) {
-        if (depth > 8) return;
+        if (depth > LibraryFolder.MAX_DEPTH) return;
         SmbFile[] list;
         try { list = dir.listFiles(); } catch (Exception e) { return; }
         for (SmbFile f : list) {
@@ -4358,7 +4259,7 @@ public final class MainActivity extends Activity {
             String rel = sub.isEmpty() ? n : sub + "/" + n;
             try {
                 if (f.isDirectory()) collectPkgPathsSmb(f, rel, out, depth + 1);
-                else if (isPackage(n)) out.add(rel);
+                else if (LibraryFolder.isPackage(n)) out.add(rel);
             } catch (Exception ignored) {}
         }
     }
@@ -4936,22 +4837,6 @@ public final class MainActivity extends Activity {
         return out;
     }
 
-    /**
-     * 防呆：曲库根目录 = 同时含 songs/ 与 list/ 的文件夹。
-     * 很多人会多选一层、直接进到 songs/ 里确认，这里自动回退到它的父目录（最多向上找两级）。
-     * 找不到标准结构就原样返回，兼容只有歌曲包、没有 list/ 索引的老曲库。
-     */
-    private static File guessLibraryRoot(File dir) {
-        if (dir == null) return null;
-        if (new File(dir, "secure_fat.gf").isFile()) return dir;
-        File cur = dir;
-        for (int i = 0; i < 2 && cur != null; i++) {
-            if (new File(cur, "songs").isDirectory() && new File(cur, "list").isDirectory()) return cur;
-            cur = cur.getParentFile();
-        }
-        return dir;
-    }
-
     private volatile LibraryFiles lastScan;
     private SmbFile scannedShare;
     private final java.util.concurrent.atomic.AtomicBoolean checkingLibrary =
@@ -5073,7 +4958,7 @@ public final class MainActivity extends Activity {
 
     private void collectLibrary(LibraryFiles files, File local, SmbFile remote, boolean indexed, int depth)
             throws IOException {
-        if (depth > 8) return;
+        if (depth > LibraryFolder.MAX_DEPTH) return;
         if (local != null) {
             File[] children = local.listFiles();
             if (children == null) throw new IOException("无法列出目录 " + local.getName());
@@ -5211,7 +5096,7 @@ public final class MainActivity extends Activity {
         indexRootSmb = null;
         currentTreeUri = null;
         final File picked = new File(path);
-        final File root = guessLibraryRoot(picked);
+        final File root = LibraryFolder.localRoot(picked);
         if (!root.getAbsolutePath().equals(picked.getAbsolutePath())) {
             final String fixed = "file://" + root.getAbsolutePath();
             Log.i(TAG, "LIBROOT GUARD: " + picked.getAbsolutePath() + " -> " + root.getAbsolutePath());
@@ -5606,7 +5491,7 @@ public final class MainActivity extends Activity {
     /** SAF 递归收集：按 document id 下钻子目录，byName 供侧载匹配，pkgs 收集歌曲包。 */
     private void collectLocal(Uri tree, String docId, HashMap<String, Uri> byName,
                               ArrayList<Uri> pkgs, int depth, String dirPath) {
-        if (depth > 8) return;
+        if (depth > LibraryFolder.MAX_DEPTH) return;
         Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
         try (Cursor c = getContentResolver().query(children,
                 new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -5629,7 +5514,7 @@ public final class MainActivity extends Activity {
                     Log.i(TAG, "DIR MEDIA: " + name);
                 if (mime != null && mime.equals(DocumentsContract.Document.MIME_TYPE_DIR))
                     collectLocal(tree, id, byName, pkgs, depth + 1, here);
-                else if (isPackage(name)) pkgs.add(docUri);
+                else if (LibraryFolder.isPackage(name)) pkgs.add(docUri);
             }
         } catch (Exception ignored) {}
     }
@@ -5675,7 +5560,7 @@ public final class MainActivity extends Activity {
                 for (Uri pkgUri : pkgs) {
                     String name = pkgUri.getLastPathSegment();
                     if (name == null) continue;
-                    if (!isPackage(name)) continue;
+                    if (!LibraryFolder.isPackage(name)) continue;
                     boolean jdtv = name.toLowerCase(Locale.ROOT).endsWith(".jdtv");
                     ArrayList<String> dirs = new ArrayList<>();
                     try (Ipk probe = new Ipk(new UriSources.Reader(this, pkgUri))) {
@@ -11676,11 +11561,21 @@ public final class MainActivity extends Activity {
         if (inFavorites) { showSongs(favoriteRefs(), "收藏"); return; }
         if (playReturnSource == 3) { searchScreen(); return; } // 搜索页进入 → 回搜索页并恢复光标
         if (currentRefs != null) showSongs(currentRefs, currentLabel);
-        else settings(false);
+        else librarySettings();
     }
 
     @Override public void onBackPressed() {
         if (pairing != null) { finish(); return; }
+        if (!inGameDialog && root != null && root.getTag() instanceof FolderBrowser) {
+            ((FolderBrowser) root.getTag()).back();
+            return;
+        }
+        if (startupHomePending && !inGameDialog) {
+            if (root == null) return;
+            if (root instanceof OptionsPage && ((OptionsPage) root).back == null) finish();
+            else librarySettings();
+            return;
+        }
         if (root instanceof OptionsPage && ((OptionsPage)root).back != null && !inGameDialog) {
             ((OptionsPage)root).back.run();
             return;
@@ -11884,7 +11779,7 @@ public final class MainActivity extends Activity {
             root.addView(back);
             back.setOnClickListener(v -> {
                 if (hasSongs) showSongs(currentRefs, currentLabel);
-                else settings(false);
+                else librarySettings();
             });
             back.requestFocus();
         });
@@ -11921,6 +11816,7 @@ public final class MainActivity extends Activity {
         pairing = new JoyPairingView(this, theme.cAccent, readableOn(theme.cAccent));
         root.addView(pairing, new LinearLayout.LayoutParams(-1,-1));
         installScreen(false);
+        if (!backgrounded) startJoyInput();
         updatePairing();
     }
 
@@ -12063,7 +11959,7 @@ public final class MainActivity extends Activity {
         super.onResume();
         backgrounded = false;
         if (pairingOverContent && active && !showPause) showPauseOverlay();
-        startJoyInput();
+        if (!startupHomePending) startJoyInput();
         updatePairing();
         if (pairing == null) resumeForegroundMedia();
     }
@@ -12191,6 +12087,10 @@ public final class MainActivity extends Activity {
     private AmbientBgView ambientBg;        // 轻量动态背景（替代被禁用的主题视频）
 
     @Override protected void onDestroy() {
+        if (root != null && root.getTag() instanceof FolderBrowser) {
+            FolderBrowser browser = (FolderBrowser) root.getTag();
+            if (browser.task != null) browser.task.cancel(true);
+        }
         stopSongPreview(); // 销毁时释放预览播放器与临时文件
         stopBgm();
         if (crashServer != null) { crashServer.stop(); crashServer = null; }

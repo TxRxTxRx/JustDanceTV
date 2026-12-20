@@ -7,7 +7,7 @@ android {
     }
     namespace 'com.ggdd.dancetv'
     compileSdk 35
-    defaultConfig { applicationId 'com.ggdd.dancetv'; minSdk 23; targetSdk 28; versionCode 2002; versionName '2.0.2' }
+    defaultConfig { applicationId 'com.ggdd.dancetv'; minSdk 23; targetSdk 28; versionCode 2003; versionName '2.0.3' }
     // 保持与既有渠道安装包相同的签名。发布前另行核对证书指纹。
     buildTypes {
         debug {

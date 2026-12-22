@@ -90,7 +90,10 @@ final class Ipk implements Closeable {
     Ipk(SmbRandomAccess remote) throws IOException { this(new RemoteReader(remote)); }
     // A song view reuses validated offsets from this package's directory scan.
     Ipk(File local, SmbFile smb, Collection<Entry> song, long expectedLength) throws IOException {
-        f = local != null ? new LocalReader(local) : new RemoteReader(smb.openRandomAccess("r"));
+        this(local != null ? new LocalReader(local) : new RemoteReader(smb.openRandomAccess("r")), song, expectedLength);
+    }
+    Ipk(RandomReader reader, Collection<Entry> song, long expectedLength) throws IOException {
+        f = reader;
         try {
             if (f.length() != expectedLength) throw new IOException("曲包已变更，请重新连接曲库");
             entries.addAll(song);

@@ -334,7 +334,7 @@ public final class MainActivity extends Activity {
             if (next != null) next.run();
         } else {
             Toast.makeText(this, "未获得存储权限，无法读取本地文件夹", Toast.LENGTH_LONG).show();
-            if (next != null) librarySettings();
+            if (next != null) browseStorageRoots(true);
         }
     }
 
@@ -694,6 +694,7 @@ public final class MainActivity extends Activity {
     /** 冠军头像头顶佩戴的金色王冠：纯 Canvas 绘制（TV 禁 emoji），底部为向下凸的弧线以贴合圆形头顶部，整体右倾佩戴。
      *  带深色描边保证任意背景可见；位图四周留白避免旋转/描边被裁。 */
 
+    private static final int STORAGE_SETTINGS = 421;
     private static final int PICK_FOLDER = 1;
     private static final int PICK_SKIN_ZIP = 7;  // 导入 ZIP 皮肤
     private static final String[] COVER_SUFFIXES = {"_cover_generic.tga.ckd", "_cover_online.tga.ckd"};
@@ -3560,14 +3561,14 @@ public final class MainActivity extends Activity {
         OptionsPage page = new OptionsPage(startupHomePending ? "选择曲库位置" : "我的曲库",
                 startupHomePending ? null : this::settingsMenu);
         boolean canScan = cachedCreds != null && cachedCreds.length >= 3 && cachedCreds[0] != null
-                && (cachedCreds[0].startsWith("smb://") || cachedCreds[0].startsWith("file://"));
+                && (cachedCreds[0].startsWith("smb://") || LibraryStartup.isLocal(cachedCreds[0]));
         if (canScan) {
             page.option(SettingsIcon.Kind.REFRESH,"刷新曲库",null,"扫描当前文件夹，查找新添加的歌曲。", () -> {
                 inSettingsSub = false;
                 connect(cachedCreds[0], cachedCreds[1], cachedCreds[2], false);
             });
         }
-        page.option(SettingsIcon.Kind.LIBRARY,"移动存储",null,"选择 U 盘或移动硬盘中的曲库文件夹。",() -> withStorage(() -> browseStorageRoots(true)));
+        page.option(SettingsIcon.Kind.LIBRARY,"移动存储",null,"选择 U 盘或移动硬盘中的曲库文件夹。",() -> browseStorageRoots(true));
         page.option(SettingsIcon.Kind.LIBRARY,"本地文件夹",null,"选择电视内部存储中的曲库文件夹。",() -> withStorage(() -> browseLocalDir(android.os.Environment.getExternalStorageDirectory())));
         page.option(SettingsIcon.Kind.LIBRARY,"局域网共享",null,"查找同一网络中电脑或 NAS 上的共享文件夹。",() -> discover("", ""));
         if (canScan) page.option(SettingsIcon.Kind.OPTIONS,"曲库维护",null,"查看扫描结果，排查缺少歌曲的问题。",this::libraryMaintenance);
@@ -3616,57 +3617,87 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void browseStorageRoots(boolean removableOnly) {
-        final ArrayList<File> roots = localRoots();
-        if (removableOnly) {
-            File primary = android.os.Environment.getExternalStorageDirectory();
-            for (int i = roots.size() - 1; i >= 0; i--) {
-                File root = roots.get(i);
-                try {
-                    if (!android.os.Environment.isExternalStorageRemovable(root)) roots.remove(i);
-                } catch (IllegalArgumentException unknownVolume) {
-                    // 部分电视的 USB 挂载目录未登记在系统卷列表中。
-                    if (root.equals(primary) || root.getPath().startsWith("/storage/emulated/")) roots.remove(i);
+    private void browseStorageRoots(boolean external) {
+        screen(external ? "移动存储" : "选择存储设备");
+        final LinearLayout page = root;
+        page.setTag((Runnable) this::librarySettings);
+        status.setText("正在检测存储设备…");
+        work.execute(() -> {
+            StorageRoots scan = StorageRoots.scan(this, external);
+            ui.post(() -> {
+                if (root != page) return;
+                boolean granted = hasStoragePermission();
+                status.setText(!granted ? "未获得存储权限。请允许读取文件，或通过系统选择曲库文件夹。"
+                        : scan.devices.isEmpty() ? "没有找到存储设备。请确认电视能打开硬盘，或通过系统选择文件夹。"
+                        : "请选择曲库所在的设备。无法读取时，请通过系统选择曲库文件夹。");
+                ListView list = new ListView(this);
+                ArrayList<String> labels = new ArrayList<>();
+                ArrayList<Runnable> actions = new ArrayList<>();
+                if (!granted) {
+                    labels.add("申请存储权限");
+                    actions.add(() -> withStorage(() -> browseStorageRoots(external)));
+                    labels.add("打开应用权限设置");
+                    actions.add(() -> {
+                        try {
+                            startActivityForResult(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.parse("package:" + getPackageName())), STORAGE_SETTINGS);
+                        } catch (android.content.ActivityNotFoundException e) {
+                            Toast.makeText(this, "请在电视设置中打开应用权限", Toast.LENGTH_LONG).show();
+                        }
+                    });
                 }
-            }
-            if (roots.size() == 1) {
-                browseLocalDir(roots.get(0));
-                return;
-            }
+                for (StorageRoots.Device device : scan.devices.values()) {
+                    String state = device.readable ? "可读取" : "无法读取，请用系统选择";
+                    if ("checking".equals(device.state)) state = "正在检查，请稍后重新检测";
+                    if ("unmounted".equals(device.state) || "removed".equals(device.state)) state = "未挂载，请检查连接";
+                    labels.add(device.label + "　" + state + (device.readable ? "\n" + storageLabel(device.path) : ""));
+                    actions.add(device.readable ? () -> browseLocalDir(device.path) : this::pickStorageFolder);
+                }
+                labels.add("重新检测");
+                actions.add(() -> browseStorageRoots(external));
+                labels.add("通过系统选择曲库文件夹");
+                actions.add(this::pickStorageFolder);
+                labels.add("存储检测详情");
+                actions.add(() -> {
+                    screen("存储检测详情");
+                    Runnable back = () -> browseStorageRoots(external);
+                    root.setTag(back);
+                    status.setText(Build.MANUFACTURER + " " + Build.MODEL + "　Android " + Build.VERSION.RELEASE
+                            + "　存储权限" + (granted ? "已允许" : "未允许"));
+                    android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+                    scroll.addView(text(scan.details.length() == 0 ? "未发现存储卷" : scan.details.toString().trim(), 16));
+                    root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+                    Button close = button("返回", back);
+                    root.addView(close);
+                    close.requestFocus();
+                });
+                labels.add("返回曲库位置");
+                actions.add(this::librarySettings);
+                list.setAdapter(new BaseAdapter() {
+                    public int getCount() { return labels.size(); }
+                    public Object getItem(int i) { return labels.get(i); }
+                    public long getItemId(int i) { return i; }
+                    public View getView(int i, View old, ViewGroup group) {
+                        TextView row = text(labels.get(i), 18);
+                        row.setPadding(dp(14), dp(13), dp(14), dp(13));
+                        row.setBackground(rowSelector());
+                        return row;
+                    }
+                });
+                list.setOnItemClickListener((parent, view, position, id) -> actions.get(position).run());
+                page.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+                list.requestFocus();
+            });
+        });
+    }
+
+    private void pickStorageFolder() {
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION), PICK_FOLDER);
+        } catch (android.content.ActivityNotFoundException | SecurityException e) {
+            Toast.makeText(this, "电视不支持系统文件夹选择，请检查存储权限后重新检测，或使用局域网共享。", Toast.LENGTH_LONG).show();
         }
-        screen(removableOnly ? "移动存储" : "选择存储设备");
-        status.setText("请选择曲库所在的存储设备。");
-        final BaseAdapter adapter = new BaseAdapter() {
-            public int getCount() { return roots.size(); }
-            public Object getItem(int p) { return roots.get(p); }
-            public long getItemId(int p) { return p; }
-            public View getView(int p, View cv, ViewGroup par) {
-                File f = roots.get(p);
-                LinearLayout row = new LinearLayout(MainActivity.this);
-                row.setOrientation(LinearLayout.VERTICAL);
-                row.setPadding(dp(14), dp(10), dp(14), dp(10));
-                row.setBackground(rowSelector());
-                row.addView(text(storageLabel(f), 19));
-                row.addView(text(f.getName(), 13));
-                return row;
-            }
-        };
-        Button back = button("返回");
-        root.addView(back);
-        back.setOnClickListener(v -> librarySettings());
-        ListView list = new ListView(this);
-        list.setAdapter(adapter);
-        list.setSelector(new ColorDrawable(Color.TRANSPARENT));
-        list.setFocusable(true);
-        list.setItemsCanFocus(false);
-        list.setOnItemClickListener((p, view, position, id) -> browseLocalDir(roots.get(position)));
-        root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
-        if (roots.isEmpty()) {
-            status.setText(removableOnly ? "未检测到移动存储设备。请插入 U 盘或移动硬盘，确认供电正常后重新检测。" : "没有可读取的存储设备，请检查设备连接和存储权限。");
-            Button retry = button("重新检测", () -> browseStorageRoots(removableOnly));
-            root.addView(retry, root.indexOfChild(back));
-            retry.requestFocus();
-        } else list.requestFocus();
     }
 
     /** 收集所有可访问的存储根：内部存储 + 外置 USB/SD 卡（跨品牌，不依赖 DocumentsUI）。 */
@@ -4933,7 +4964,7 @@ public final class MainActivity extends Activity {
         void add(LegacyLibrary.Pack file, boolean indexed) throws IOException {
             String name = file.name.toLowerCase(Locale.ROOT);
             if (name.startsWith("._")) return;
-            if (LegacyLibrary.tracked(name)) {
+            if (file.uri == null && LegacyLibrary.tracked(name)) {
                 if (file.modified < 0) file.stamp();
                 stamps.remember(file);
             }
@@ -5033,7 +5064,7 @@ public final class MainActivity extends Activity {
             String label = pack.name + " · " + chart.id;
             SongRef ref = pack.file != null
                     ? new SongRef(label, pack.file, side == null ? null : side.file, chart.dir, false)
-                    : new SongRef(label, pack.smb, null, side == null ? null : side.smb, null, chart.dir);
+                    : new SongRef(label, pack.smb, pack.uri, side == null ? null : side.smb, side == null ? null : side.uri, chart.dir);
             ref.legacy = chart;
             ref.playlists = library.playlists;
             ref.fromIndex(chart.title, chart.artist, chart.year, chart.coaches);
@@ -5050,7 +5081,7 @@ public final class MainActivity extends Activity {
         }
         for (LegacyLibrary.Pack pack : files.jdtv) {
             ArrayList<String> dirs = new ArrayList<>();
-            try (Ipk ipk = pack.file != null ? new Ipk(pack.file) : new Ipk(pack.smb)) {
+            try (Ipk ipk = pack.openFull()) {
                 dirs.addAll(ipk.songDirs());
             } catch (IOException ex) {
                 scanIssues.add(pack.name + " 无法读取 JDTV 曲包");
@@ -5060,7 +5091,7 @@ public final class MainActivity extends Activity {
             for (String dir : dirs) {
                 String label = dirs.size() == 1 ? pack.name : pack.name + " · " + shortMap(dir);
                 refs.add(pack.file != null ? new SongRef(label, pack.file, null, dir, true)
-                        : new SongRef(label, pack.smb, null, null, null, dir, true));
+                        : new SongRef(label, pack.smb, pack.uri, null, null, dir, true));
             }
         }
         files.indexed = indexed;
@@ -5169,6 +5200,8 @@ public final class MainActivity extends Activity {
     private void connect(String url, String user, String password, boolean auto, boolean rebuild) {
         if (url != null && url.startsWith("file://")) { connectLocal(url.substring(7), auto, rebuild); return; }
         localRoot = null;
+        currentTreeUri = null;
+        if (url != null && url.startsWith("content://")) { listLocal(Uri.parse(url)); return; }
         bgmFile = null;
         atHome = false;
         bgmSmb = null; bgmUri = null;
@@ -5476,6 +5509,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int req, int result, Intent data) {
         super.onActivityResult(req, result, data);
+        if (req == STORAGE_SETTINGS) { browseStorageRoots(true); return; }
         if (req == PICK_SKIN_ZIP) {
             if (result == RESULT_OK && data != null && data.getData() != null)
                 importSkinZip(data.getData());
@@ -5483,21 +5517,25 @@ public final class MainActivity extends Activity {
         }
         if (req != PICK_FOLDER || result != RESULT_OK || data == null) return;
         Uri tree = data.getData();
-        if (tree == null) return;
-        try { getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (SecurityException ignored) {}
-        listLocal(tree);
+        if (tree == null || !"content".equals(tree.getScheme()) || !DocumentsContract.isTreeUri(tree)) return;
+        try {
+            getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (SecurityException e) {
+            Toast.makeText(this, "本次授权仅临时有效，下次启动请重新选择文件夹。", Toast.LENGTH_LONG).show();
+        }
+        connect(tree.toString(), "", "", false);
     }
 
     /** SAF 递归收集：按 document id 下钻子目录，byName 供侧载匹配，pkgs 收集歌曲包。 */
     private void collectLocal(Uri tree, String docId, HashMap<String, Uri> byName,
-                              ArrayList<Uri> pkgs, int depth, String dirPath) {
+                              LibraryFiles files, int depth, String dirPath) {
         if (depth > LibraryFolder.MAX_DEPTH) return;
         Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
         try (Cursor c = getContentResolver().query(children,
                 new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                         DocumentsContract.Document.COLUMN_DISPLAY_NAME,
                         DocumentsContract.Document.COLUMN_MIME_TYPE}, null, null, null)) {
-            if (c == null) return;
+            if (c == null) throw new IllegalStateException("无法读取授权目录");
             while (c.moveToNext()) {
                 String id = c.getString(0);
                 String name = c.getString(1);
@@ -5513,14 +5551,22 @@ public final class MainActivity extends Activity {
                 if (ln.endsWith(".mp4") || ln.endsWith(".mkv") || ln.endsWith(".webm"))
                     Log.i(TAG, "DIR MEDIA: " + name);
                 if (mime != null && mime.equals(DocumentsContract.Document.MIME_TYPE_DIR))
-                    collectLocal(tree, id, byName, pkgs, depth + 1, here);
-                else if (LibraryFolder.isPackage(name)) pkgs.add(docUri);
+                    collectLocal(tree, id, byName, files, depth + 1, here);
+                else if (files != null && (LibraryFolder.isPackage(name) || ln.endsWith(".mp4")
+                        || ln.endsWith(".mkv") || ln.endsWith(".webm")))
+                    files.add(new LegacyLibrary.Pack(getApplicationContext(), docUri, docId, name), false);
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            if (depth == 0 && files != null) throw new IllegalStateException("请检查硬盘连接并重新授权曲库文件夹", e);
+            Log.w(TAG, "无法读取子目录 " + dirPath, e);
+        }
     }
 
     private void listLocal(Uri tree) {
         atHome = false;
+        lastScan = null;
+        indexRootSmb = null;
+        bgmFile = null;
         bgmSmb = null; bgmUri = null;
         loadingScreen();
         work.execute(() -> {
@@ -5535,8 +5581,8 @@ public final class MainActivity extends Activity {
 
                 ArrayList<SongRef> refs = new ArrayList<>();
                 HashMap<String, Uri> byName = new HashMap<>();
-                ArrayList<Uri> pkgs = new ArrayList<>();
-                collectLocal(tree, DocumentsContract.getTreeDocumentId(tree), byName, pkgs, 0, "");
+                LibraryFiles files = new LibraryFiles();
+                collectLocal(tree, DocumentsContract.getTreeDocumentId(tree), byName, files, 0, "");
 
                 // 优先走启动索引（本地 list/song_index.json）
                 JSONObject idx = readIndexLocal(tree, byName);
@@ -5550,39 +5596,24 @@ public final class MainActivity extends Activity {
                             bgmUri = byName.get(pp[pp.length - 1]);
                         }
                     }
-                    afterLaunch(() -> {
-                        showSongs(refs, "本地文件夹（索引）", true); // 打开 APP 即按开关随机排序
-                        loadThemeGifAsync(null, tree);
-                    });
-                    return;
+                    HashSet<Uri> indexed = new HashSet<>();
+                    for (SongRef ref : refs) indexed.add(ref.uri);
+                    for (int i = files.jdtv.size() - 1; i >= 0; i--)
+                        if (indexed.contains(files.jdtv.get(i).uri)) files.jdtv.remove(i);
                 }
-
-                for (Uri pkgUri : pkgs) {
-                    String name = pkgUri.getLastPathSegment();
-                    if (name == null) continue;
-                    if (!LibraryFolder.isPackage(name)) continue;
-                    boolean jdtv = name.toLowerCase(Locale.ROOT).endsWith(".jdtv");
-                    ArrayList<String> dirs = new ArrayList<>();
-                    try (Ipk probe = new Ipk(new UriSources.Reader(this, pkgUri))) {
-                        dirs.addAll(probe.songDirs());
-                    } catch (Exception ignored) {}
-                    if (dirs.isEmpty()) dirs.add("");
-                    for (String dir : dirs) {
-                        String label = dirs.size() == 1 ? name : name + " · " + shortMap(dir);
-                        Uri sideUri = null;
-                        if (!jdtv) { // jdtv 内置 H.264，无需侧载
-                            for (String cand : sidecarCandidates(name, dir)) {
-                                Uri hit = byName.get(cand);
-                                if (hit != null) { sideUri = hit; Log.i(TAG, "SIDECAR HIT: " + name + " -> " + cand); break; }
-                            }
-                        }
-                        refs.add(new SongRef(label, null, pkgUri, null, sideUri,
-                                dir.isEmpty() ? null : dir, jdtv));
-                    }
-                }
-                Collections.sort(refs, (a, b) -> String.CASE_INSENSITIVE_ORDER.compare(a.name, b.name));
+                LegacyLibrary library = LegacyLibrary.scan(files.ipks, files::sidecar, null);
+                publishLibrary(null, null, refs, !refs.isEmpty(), files, library);
+                if (refs.isEmpty()) throw new IOException("未找到可读取的曲包，请选择包含 .ipk 或 .jdtv 的文件夹");
+                localNameCache = byName;
                 afterLaunch(() -> {
-                    showSongs(refs, "本地文件夹", true); // 打开 APP 即按开关随机排序
+                    cachedCreds = new String[]{tree.toString(), "", ""};
+                    for (android.content.UriPermission grant : getContentResolver().getPersistedUriPermissions()) {
+                        if (grant.isReadPermission() && tree.equals(grant.getUri())) {
+                            saveLocalSource(tree.toString());
+                            break;
+                        }
+                    }
+                    showSongs(refs, "系统授权文件夹", true);
                     loadThemeGifAsync(null, tree);
                 });
             } catch (Exception e) { error("读取目录失败", e); }
@@ -5901,7 +5932,8 @@ public final class MainActivity extends Activity {
     private String favoriteKey(SongRef r) {
         if (r == null) return null;
         if (r.legacy != null) {
-            String path = r.localFile != null ? r.localFile.getAbsolutePath() : r.smb.getPath();
+            String path = r.localFile != null ? r.localFile.getAbsolutePath()
+                    : r.uri != null ? r.uri.toString() : r.smb.getPath();
             return path + "#" + r.legacy.id;
         }
         if (r.idxUid != null && !r.idxUid.isEmpty()) return r.idxUid;
@@ -7352,7 +7384,7 @@ public final class MainActivity extends Activity {
         // 使用 showSongs 时保存的当前 tree
         if (currentTreeUri == null) return null;
         collectLocal(currentTreeUri, DocumentsContract.getTreeDocumentId(currentTreeUri),
-                m, new ArrayList<>(), 0, "");
+                m, null, 0, "");
         return m.get(name);
     }
     private Uri currentTreeUri;
@@ -7701,6 +7733,7 @@ public final class MainActivity extends Activity {
     private MediaDataSource source(SongRef ref, LegacyLibrary.Asset asset, boolean video) throws IOException {
         Ipk.Entry e = asset.entry;
         if (asset.pack != null) {
+            if (asset.pack.uri != null) return new UriSources.Media(this, asset.pack.uri, e);
             return asset.pack.file != null ? new FileMediaSource(asset.pack.file, e)
                     : new SmbMediaSource(asset.pack.smb, e);
         }
@@ -11566,6 +11599,10 @@ public final class MainActivity extends Activity {
 
     @Override public void onBackPressed() {
         if (pairing != null) { finish(); return; }
+        if (!inGameDialog && root != null && root.getTag() instanceof Runnable) {
+            ((Runnable) root.getTag()).run();
+            return;
+        }
         if (!inGameDialog && root != null && root.getTag() instanceof FolderBrowser) {
             ((FolderBrowser) root.getTag()).back();
             return;

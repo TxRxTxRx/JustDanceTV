@@ -22,7 +22,23 @@ final class LegacyLibrary {
     static final class Pack {
         final File file;
         final SmbFile smb;
+        final android.net.Uri uri;
+        final android.content.Context context;
         final String name, parent;
+
+        Pack(android.content.Context context, android.net.Uri uri, String parent, String name) {
+            this.file = null;
+            this.smb = null;
+            this.context = context;
+            this.uri = uri;
+            this.name = name;
+            this.parent = parent;
+        }
+
+        Ipk openFull() throws IOException {
+            if (uri != null) return new Ipk(new UriSources.Reader(context, uri));
+            return file != null ? new Ipk(file) : new Ipk(smb);
+        }
         long length, modified = -1;
 
         void stamp() throws IOException {
@@ -40,6 +56,8 @@ final class LegacyLibrary {
         }
 
         Pack(File file, SmbFile smb) {
+            this.uri = null;
+            this.context = null;
             this.file = file;
             this.smb = smb;
             name = file != null ? file.getName() : smb.getName();
@@ -47,6 +65,7 @@ final class LegacyLibrary {
         }
 
         Ipk open(Collection<Ipk.Entry> entries) throws IOException {
+            if (uri != null) return new Ipk(new UriSources.Reader(context, uri), entries, length);
             return new Ipk(file, smb, entries, length);
         }
     }
@@ -353,7 +372,7 @@ final class LegacyLibrary {
 
     private static PackIndex parse(Pack pack) throws IOException {
         PackIndex data = new PackIndex();
-        try (Ipk ipk = pack.file != null ? new Ipk(pack.file) : new Ipk(pack.smb)) {
+        try (Ipk ipk = pack.openFull()) {
             if (pack.modified >= 0 && pack.length != ipk.length()) throw new IOException("曲包大小已变化");
             pack.length = ipk.length();
             boolean flat = false;
